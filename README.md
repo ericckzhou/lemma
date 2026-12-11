@@ -2,7 +2,9 @@
 
 *Small tasks. Verified results.*
 
-An MCP server that hands small, read-only questions about a repository to a model running on your own computer. It has one tool, `investigate`.
+Lemma is an MCP server that delegates small, read-only repository investigations to a language model running on your own computer. It exposes one tool for now, investigate.
+
+Built for `Qwen4-35B-A3B`, Lemma aims to reduce cloud context consumption by offloading bounded investigations to local inference. Its underlying architecture remains model-agnostic.
 
 ## Use
 1. Copy [lemma.example.toml](lemma.example.toml) to `~/.lemma/config.toml` and list your `approved_roots`.
