@@ -1,0 +1,119 @@
+import json
+
+import pytest
+from conftest import FakeModel, answer, finding
+
+from lemma.config import Limits
+from lemma.inference import Completion, ContextOverflow, InferenceError, InferenceTimeout, Message, Unavailable
+from lemma.loop import investigate
+from lemma.runlog import RunLog
+
+READ = [("Read", {"path": "src/app.py"})]
+
+
+def run(ws, *replies, questions=("What is the timeout?",), log=lambda e: None, cancelled=lambda: False, **limits):
+    model = FakeModel(*replies)
+    return investigate(list(questions), ws, model, Limits(**limits), log, cancelled), model
+
+
+def test_reads_then_answers(ws):
+    r, model = run(ws, READ, answer(finding()))
+    assert (r.outcome, r.references_valid, r.unanswered, r.warnings) == ("done", True, [], [])
+    assert (r.stats.requests, r.stats.tool_calls, r.stats.input_tokens, r.stats.peak_context) == (2, 1, 200, 100)
+    tool = model.seen[1][-1]
+    assert (tool.role, tool.tool_call_id) == ("tool", "c0") and "3\tTIMEOUT = 45" in tool.content
+
+
+@pytest.mark.parametrize("text", ["```json\n{}\n```", "I found {this}. Here it is: {} Done."])
+def test_accepts_fences_and_prose(ws, text):
+    assert run(ws, text.replace("{}", answer(finding())))[0].references_valid
+
+
+@pytest.mark.parametrize("change", [{"file": "src/nope.py"}, {"line": 99}, {"line": 0}, {"quote": "TIMEOUT = 30"}, {"quote": "T"}, {"file": ".env", "line": 1, "quote": "SECRET=hunter2"},
+                                    {"file": "../../outside.txt", "line": 1, "quote": "SECRET outside"}])
+def test_bad_evidence_is_caught(ws, change):
+    r, _ = run(ws, answer(finding(**change)))
+    assert r.outcome == "done" and not r.references_valid
+    assert r.findings[0].evidence[0].problem and r.warnings
+
+
+def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
+    assert not run(ws, answer(finding(evidence=[])))[0].references_valid
+    assert run(ws, answer(finding(status="insufficient", evidence=[])))[0].references_valid
+
+
+def test_missing_and_extra_answers(ws):
+    r, _ = run(ws, answer(finding(1), finding(1), finding(7)), questions=("a", "b"), max_questions=2)
+    assert r.unanswered == [2] and not r.references_valid and len(r.findings) == 1 and len(r.warnings) == 2
+
+
+@pytest.mark.parametrize("text", ["", "It is 45.", '{"findings": "none"}', '{"findings": [{"question": 1}]}', "[1]", "{" * 5000])
+def test_unreadable_answer(ws, text):
+    r, _ = run(ws, text)
+    assert r.outcome == "invalid_answer" and r.unanswered == [1] and not r.references_valid
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_question_limit(ws, count):
+    with pytest.raises(ValueError):
+        run(ws, "", questions=["q"] * count)
+
+
+def test_bad_tool_calls_come_back_as_errors(ws):
+    bad = [("Bash", {"command": "dir"}), ("Read", "not json"), ("Read", "[1]"), ("Read", {"file": "x"}), ("Read", {"path": "../../outside.txt"}),
+           ("Grep", {"pattern": "45", "path": None, "glob": None})]
+    r, model = run(ws, bad, answer(finding()))
+    out = [m.content for m in model.seen[1] if m.role == "tool"]
+    assert all(o.startswith("Error") for o in out[:5]) and out[5].startswith("src/app.py:3")
+    assert r.stats.refused_calls == 1 and r.outcome == "done"
+
+
+def test_tool_call_limit_holds_within_one_turn(ws):
+    r, _ = run(ws, READ * 10, max_tool_calls=3)
+    assert r.outcome == "limit_tool_calls" and r.stats.tool_calls == 3
+
+
+def test_endless_calls_end(ws):
+    r, _ = run(ws, READ, max_tool_calls=4)
+    assert r.outcome == "limit_tool_calls" and r.stats.requests == 5
+
+
+def test_time_limit_and_cancel(ws):
+    assert run(ws, READ, max_seconds=1e-9)[0].outcome == "limit_time"
+    assert run(ws, READ, cancelled=lambda: True)[0].outcome == "cancelled"
+
+
+def test_context_budget_stops_before_the_next_request(ws):
+    r, _ = run(ws, READ, answer(finding()), context_budget=105)
+    assert r.outcome == "limit_context" and r.stats.requests == 1
+
+
+@pytest.mark.parametrize("error,outcome", [(InferenceTimeout("slow"), "limit_time"), (ContextOverflow("full"), "limit_context"),
+                                           (InferenceError("bad"), "inference_error"), (Unavailable("down"), "inference_error")])
+def test_inference_failures(ws, error, outcome):
+    r, _ = run(ws, error)
+    assert r.outcome == outcome and r.error and r.stats.requests == 1
+
+
+def test_retries_only_when_configured_and_useful(ws):
+    r, _ = run(ws, Unavailable("down"), answer(finding()), inference_retries=1)
+    assert r.outcome == "done" and r.stats.retries == 1
+    assert run(ws, InferenceError("bad"), answer(finding()), inference_retries=1)[0].outcome == "inference_error"
+
+
+def test_a_cut_off_reply_is_never_used(ws):
+    r, _ = run(ws, Completion(Message("assistant", answer(finding())), truncated=True))
+    assert r.outcome == "truncated" and not r.findings
+
+
+def test_run_log(ws, tmp_path):
+    r, _ = run(ws, READ, answer(finding()), log=RunLog(tmp_path / "logs"))
+    (path,) = (tmp_path / "logs").iterdir()
+    events = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+    assert [e["event"] for e in events] == ["start", "inference", "tool", "inference", "end"]
+    assert events[-1]["run_id"] == r.run_id and events[0]["limits"]["max_questions"] == 1
+
+
+def test_unwritable_log_does_not_lose_the_answer(ws, tmp_path):
+    (tmp_path / "file").write_text("")
+    assert run(ws, answer(finding()), log=RunLog(tmp_path / "file"))[0].outcome == "done"

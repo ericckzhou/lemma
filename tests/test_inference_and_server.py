@@ -1,0 +1,98 @@
+import json
+from pathlib import Path
+
+import anyio
+import httpx
+import pytest
+from conftest import FakeModel, answer, finding
+from mcp.shared.memory import create_connected_server_and_client_session as connect
+
+from lemma import config, server
+from lemma.config import InferenceSettings
+from lemma.inference import ContextOverflow, InferenceError, InferenceTimeout, Message, Strata, Tool, Unavailable
+
+S = InferenceSettings(model="m", extra_body={"reasoning_effort": "high", "model": "cannot override"})
+MESSAGES = [Message("system", "s"), Message("assistant", raw={"role": "assistant", "content": None, "reasoning": "kept"}), Message("tool", "out", tool_call_id="c1")]
+
+
+def ask(handler):
+    return Strata(S, httpx.MockTransport(handler)).complete(MESSAGES, [Tool("Read", "d", {"type": "object"})], 50, 5)
+
+
+def reply(status=200, **body):
+    return lambda request: httpx.Response(status, json=body)
+
+
+def test_request_and_reply():
+    sent = {}
+
+    def handler(request):
+        sent.update(json.loads(request.content), path=request.url.path, auth=request.headers.get("authorization"))
+        call = {"id": "c9", "type": "function", "function": {"name": "Read", "arguments": '{"path": "x"}'}}
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call]}, "finish_reason": "tool_calls"}],
+                                         "usage": {"prompt_tokens": 7, "completion_tokens": 3}})
+
+    r = ask(handler)
+    assert (sent["path"], sent["model"], sent["max_tokens"], sent["reasoning_effort"], sent["auth"]) == ("/v1/chat/completions", "m", 50, "high", None)
+    assert sent["messages"] == [{"role": "system", "content": "s"}, MESSAGES[1].raw, {"role": "tool", "content": "out", "tool_call_id": "c1"}]
+    assert sent["tools"] == [{"type": "function", "function": {"name": "Read", "description": "d", "parameters": {"type": "object"}}}]
+    assert (r.message.content, r.message.tool_calls[0].name, r.input_tokens, r.output_tokens, r.truncated) == ("", "Read", 7, 3, False)
+
+
+def test_truncated_reply():
+    assert ask(reply(choices=[{"message": {"content": "x"}, "finish_reason": "length"}])).truncated
+
+
+@pytest.mark.parametrize("handler,error,retryable", [
+    (reply(400, error="prompt is too long: 140000 tokens > 130000 maximum"), ContextOverflow, False),
+    (reply(400, error="unknown model"), InferenceError, False),
+    (reply(503, error="starting"), Unavailable, True),
+    (reply(200, nothing=1), InferenceError, False),
+    (reply(200, choices=[{"message": None}]), InferenceError, False),
+    (lambda request: httpx.Response(200, text="<html>"), InferenceError, False)])
+def test_server_errors(handler, error, retryable):
+    with pytest.raises(error) as e:
+        ask(handler)
+    assert e.type is error and e.value.retryable == retryable
+
+
+@pytest.mark.parametrize("raised,error", [(httpx.ConnectError("no"), Unavailable), (httpx.ReadTimeout("slow"), InferenceTimeout)])
+def test_connection_errors(raised, error):
+    def handler(request):
+        raise raised
+
+    with pytest.raises(error):
+        ask(handler)
+
+
+@pytest.mark.parametrize("url,ok", [("http://127.0.0.1:8081", True), ("http://localhost:1", True), ("http://[::1]:1", True), ("https://api.example.com", False),
+                                    ("http://127.0.0.1.example.com", False), ("http://127.0.0.1@example.com", False), ("http://192.168.1.5", False)])
+def test_model_server_must_be_local_unless_allowed(url, ok):
+    if not ok:
+        with pytest.raises(ValueError):
+            InferenceSettings(model="m", base_url=url)
+    assert InferenceSettings(model="m", base_url=url, allow_remote=not ok)
+
+
+def test_example_config_loads_and_typos_are_errors(tmp_path):
+    s = config.load(Path(__file__).parents[1] / "lemma.example.toml")
+    assert s.approved_roots == [] and s.limits == config.Limits()
+    (tmp_path / "c.toml").write_text('[inference]\nmodel = "m"\n[limits]\nmax_tool_cals = 5\n')
+    with pytest.raises(ValueError):
+        config.load(tmp_path / "c.toml")
+
+
+def test_mcp_tool_end_to_end(repo, settings, tmp_path):
+    async def go():
+        async with connect(server.build(settings, FakeModel(answer(finding())))._mcp_server) as client:
+            (tool,) = (await client.list_tools()).tools
+            ok = await client.call_tool("investigate", {"root": str(repo), "questions": ["timeout?"]})
+            refused = await client.call_tool("investigate", {"root": str(tmp_path), "questions": ["timeout?"]})
+            many = await client.call_tool("investigate", {"root": str(repo), "questions": ["a", "b"]})
+            return tool, ok, refused, many
+
+    tool, ok, refused, many = anyio.run(go)
+    assert tool.name == "investigate" and tool.annotations.readOnlyHint and "at most 1" in tool.description
+    assert not ok.isError and ok.structuredContent["references_valid"] and ok.structuredContent["stats"]["model"] == "fake"
+    assert refused.isError and "approved" in refused.content[0].text
+    assert many.isError and "between 1 and 1" in many.content[0].text
