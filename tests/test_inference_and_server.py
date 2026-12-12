@@ -84,7 +84,8 @@ def test_example_config_loads_and_typos_are_errors(tmp_path):
 
 def test_mcp_tool_end_to_end(repo, settings, tmp_path):
     async def go():
-        async with connect(server.build(settings, FakeModel(answer(finding())))._mcp_server) as client:
+        model = FakeModel([("Read", {"path": "src/app.py"})], answer(finding()))
+        async with connect(server.build(settings, model)._mcp_server) as client:
             (tool,) = (await client.list_tools()).tools
             ok = await client.call_tool("investigate", {"root": str(repo), "questions": ["timeout?"]})
             refused = await client.call_tool("investigate", {"root": str(tmp_path), "questions": ["timeout?"]})

@@ -22,19 +22,39 @@ def test_reads_then_answers(ws):
     assert (r.stats.requests, r.stats.tool_calls, r.stats.input_tokens, r.stats.peak_context) == (2, 1, 200, 100)
     tool = model.seen[1][-1]
     assert (tool.role, tool.tool_call_id) == ("tool", "c0") and "3\tTIMEOUT = 45" in tool.content
+    assert r.findings[0].evidence[0].quote == "TIMEOUT = 45"  # copied by Lemma, not by the model
 
 
 @pytest.mark.parametrize("text", ["```json\n{}\n```", "I found {this}. Here it is: {} Done."])
 def test_accepts_fences_and_prose(ws, text):
-    assert run(ws, text.replace("{}", answer(finding())))[0].references_valid
+    assert run(ws, READ, text.replace("{}", answer(finding())))[0].references_valid
 
 
-@pytest.mark.parametrize("change", [{"file": "src/nope.py"}, {"line": 99}, {"line": 0}, {"quote": "TIMEOUT = 30"}, {"quote": "T"}, {"file": ".env", "line": 1, "quote": "SECRET=hunter2"},
-                                    {"file": "../../outside.txt", "line": 1, "quote": "SECRET outside"}])
+@pytest.mark.parametrize("change", [{"file": "src/nope.py"}, {"line": 99}, {"line": 0}, {"line": -1},
+                                    {"file": "README.md", "line": 1}, {"file": ".env", "line": 1}, {"file": "../../outside.txt", "line": 1}])
 def test_bad_evidence_is_caught(ws, change):
-    r, _ = run(ws, answer(finding(**change)))
+    r, _ = run(ws, READ, answer(finding(**change)))
     assert r.outcome == "done" and not r.references_valid
-    assert r.findings[0].evidence[0].problem and r.warnings
+    assert r.findings[0].evidence[0].problem and r.warnings and not r.findings[0].evidence[0].quote
+
+
+def test_a_quote_the_model_adds_is_ignored(ws):
+    old = {"question": 1, "status": "answered", "answer": "45", "evidence": [{"file": "src/app.py", "line": 3, "quote": "TIMEOUT = 30"}]}
+    r, _ = run(ws, READ, answer(old))
+    assert r.references_valid and r.findings[0].evidence[0].quote == "TIMEOUT = 45"
+
+
+def test_several_references_are_checked_one_by_one(ws):
+    refs = [{"file": "src/app.py", "line": n} for n in (6, 7, 3)] + [{"file": "README.md", "line": 1}]
+    r, _ = run(ws, READ, answer({"question": 1, "status": "answered", "answer": "45", "evidence": refs}))
+    got = [(e.line, e.quote, e.valid) for e in r.findings[0].evidence]
+    assert got == [(6, "def timeout():", True), (7, "    return TIMEOUT", True), (3, "TIMEOUT = 45", True), (1, "", False)]
+    assert not r.references_valid  # one unseen line is enough
+
+
+def test_response_keeps_production_evidence_fields(ws):
+    r, _ = run(ws, READ, answer(finding()))
+    assert set(r.model_dump()["findings"][0]["evidence"][0]) == {"file", "line", "quote", "valid", "problem"}
 
 
 def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
@@ -43,7 +63,7 @@ def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
 
 
 def test_missing_and_extra_answers(ws):
-    r, _ = run(ws, answer(finding(1), finding(1), finding(7)), questions=("a", "b"), max_questions=2)
+    r, _ = run(ws, READ, answer(finding(1), finding(1), finding(7)), questions=("a", "b"), max_questions=2)
     assert r.unanswered == [2] and not r.references_valid and len(r.findings) == 1 and len(r.warnings) == 2
 
 

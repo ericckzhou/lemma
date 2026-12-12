@@ -18,10 +18,10 @@ Tests need no model server: `uv run pytest`
 - **Only approved folders.** Paths that lead elsewhere are refused, including through links. So are files that usually hold secrets.
 - **Local by default.** It refuses a model server on another computer unless you set `allow_remote`.
 - **Bounded.** Time, tool calls, tokens and questions per task are all capped, and it says which cap it hit.
-- **Checked citations.** Every cited line must exist as quoted.
+- **Checked citations.** The model cites lines by number; each must be a line Lemma's tools showed it in full, in a file unchanged since. Lemma copies the line's text itself, so a quote can't be mistyped.
 
 ## What it does not guarantee
-`references_valid` means the cited lines are real. It does **not** mean that they support the answer, or that nothing was missed. Beware of answers that say something doesn't exist.
+`references_valid` means every cited line was shown to the model and is quoted exactly. It does **not** mean that they support the answer, or that nothing was missed. Beware of answers that say something doesn't exist.
 
 ## Provisional
 Every value under `[limits]` is a guess until it has been measured. Lemma also has no opinion yet on splitting work into tasks, when to delegate, or which models to trust; that is left to the caller.

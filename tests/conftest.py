@@ -57,5 +57,5 @@ def answer(*findings):
     return json.dumps({"findings": list(findings)})
 
 
-def finding(question=1, status="answered", file="src/app.py", line=3, quote="TIMEOUT = 45", **extra):
-    return {"question": question, "status": status, "answer": "45 seconds", "evidence": [{"file": file, "line": line, "quote": quote}], **extra}
+def finding(question=1, status="answered", file="src/app.py", line=3, **extra):
+    return {"question": question, "status": status, "answer": "45 seconds", "evidence": [{"file": file, "line": line}], **extra}

@@ -33,9 +33,10 @@ ASK = """Answer each question about the repository.
 
 Reply with one JSON object and nothing else (no code fence), with one entry per question:
 
-{{"findings": [{{"question": 1, "status": "answered" or "insufficient", "answer": "your answer", "evidence": [{{"file": "path relative to the repository root", "line": 123, "quote": "the exact text of that line"}}]}}]}}
+{{"findings": [{{"question": 1, "status": "answered" or "insufficient", "answer": "your answer", "evidence": [{{"file": "path relative to the repository root", "line": 123}}]}}]}}
 
-Use "insufficient" when nothing in the repository can settle the question. Give all the evidence needed to support each answer."""
+Use "insufficient" when nothing in the repository can settle the question. Give all the evidence needed to support each answer.
+Evidence is a line the tools showed you, by its line number; its text is copied for you, so don't quote it."""
 
 
 class _Stop(Exception):
