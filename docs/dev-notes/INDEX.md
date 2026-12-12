@@ -9,6 +9,9 @@ single-trial samples on a development set. Treat the results as directions, not 
 ## 02 Tool trust
 - [model-tool-use.md](02-tool-trust/model-tool-use.md): how Qwen4-35B-A3B uses Read, Grep and Glob, and its evidence
   defects.
+- [toolset-evidence.md](02-tool-trust/toolset-evidence.md): what the tool traces show, the latency model, why
+  no new tool is justified, and the Grep overflow summary experiment (rejected for the current scope) with its
+  lessons.
 
 ## 03 Model optimization
 - [reasoning-effort.md](03-model-optimization/reasoning-effort.md): high vs low reasoning effort. Production stays at
