@@ -1,7 +1,8 @@
 # Reference-based evidence (experimental)
 
-Status: implemented on branch `e3-reference-evidence`, evaluated twice on the development set, **not merged**
-until held-out validation.
+Status: **range-based references were rejected.** They failed held-out validation and made the caller's response
+larger (below). Their code is kept on branch `e3-reference-evidence` for reproducibility. The successor,
+single-line references, is implemented on branch `e3c-line-references` and is being evaluated.
 
 ## Problem
 The model cited the right lines but sometimes mis-copied them (see
@@ -65,3 +66,77 @@ Only the cap and its instruction changed.
   from the first evaluation is run-to-run variation, since only the cap changed.
 - References were somewhat wider than under the 10-line cap: mean 9 vs 7.5 lines. There were fewer references, so total quoted lines
   rose only about 8%. One reference used the full 25 lines. Whether stating the cap encourages wider ranges is untested.
+
+## Held-out validation: failed
+Question-level held-out validation, on new questions about the same repository, not a different repository. Production
+and the 25-line candidate ran once each, with acceptance criteria fixed beforehand.
+- The candidate succeeded on two thirds of the questions; production succeeded on all of them.
+  - One citation was over the 25-line cap. That is the same failure as before, at a higher cap.
+  - One range crossed a line that had been shown cut, because it was too long to display. It was rejected correctly,
+    since a cut line is not evidence. Production had cited the lines around it one at a time.
+  - One question the repository cannot settle got a definite answer, where production abstained. With one trial,
+    this cannot be attributed to the evidence format.
+- Unseen, cut and stale lines were never accepted.
+
+## The trade-off: local output against the caller's context
+Lemma exists to save the caller's context. Measured on the MCP response as the caller receives it:
+- Ranges cut the model's final-turn output by about a third.
+- They returned about 4.5 times as many quoted lines.
+- That made the whole response about 45% larger (character counts, and a tokenizer proxy).
+- Production's single-line citations already gave full evidence coverage, so the wider ranges added context without
+  improving measured support.
+
+Lessons:
+- Measure what the caller receives, not only what the local model generates.
+- Per-line citations are the right granularity for this model. The copy defect is better fixed by removing the quote
+  than by changing what is cited.
+
+## What range references got right, and what they got wrong
+Kept:
+- Removing the quote from the model's output eliminates copy errors by construction.
+- Lemma can record what the model was actually shown, and refuse lines that were never shown, shown cut, or changed
+  since. These checks held in every run.
+- The model adopted a new evidence format without schema failures.
+
+Rejected:
+- Ranges need a size cap, and every cap tried rejected some legitimate evidence.
+- Ranges cross lines that were cut or never shown.
+- Ranges multiply the text returned to the caller.
+
+## Lesson
+Optimize the complete delegation pipeline: local inference, evidence quality, caller-side context consumption and
+verification costs. Local token savings alone do not establish an improvement.
+
+## Single-line references (adopted)
+The model cites a file and a line, as production does, and no longer writes the quote. Lemma fills in the line's text
+from what it showed the model. The response format is unchanged. The observation, truncation, staleness and path
+checks are kept. Ranges, the cap and range handling are removed, so the evidence check is smaller than production's.
+
+Evaluation, one trial each, criteria fixed beforehand:
+- **Regression screen** (development questions that had failed before): every earlier copy and range failure
+  recovered; abstentions held. Every accepted line was independently confirmed in the recorded tool output. The
+  response was 4% larger than production's on the same questions.
+- **New questions** (same repository): same verdicts as production on every question, and the same evidence
+  sufficiency. No rejected or irrelevant references. A response about 5% larger, inside the 10% budget. No
+  increase in citations beyond the warning level. Production mis-copied one quote; single-line references cannot.
+- **Both production and single-line references failed both abstention questions.** These questions asked about the
+  current state of the owner's installation, which the repository cannot show, and both arms described the mechanism
+  as though it settled the state. Because abstention was an acceptance requirement, the candidate is not accepted as
+  specified, even though the failure is shared with production and is not caused by the evidence format.
+
+Takeaways:
+- Removing the quote while keeping single-line granularity gives production's correctness and response size without
+  copy errors. Local output savings were modest and varied between runs.
+- Abstention on "current state" questions is a weakness of the model under the present question wording, and is
+  more pressing than evidence representation. It needs its own experiment.
+
+## Decision: adopted
+Single-line references are adopted as an explicit engineering decision, **not** because they passed their
+acceptance criteria. They failed one of those criteria (abstention), exactly as production did. The reasons:
+- quotes are retrieved deterministically from what the model was shown;
+- the evidence check is simpler than before;
+- quote-copy errors are eliminated;
+- no regression was observed on the new questions measured.
+
+No statistical equivalence is claimed, since the samples are single trials. The range-based variants stay on their
+branch, rejected.

@@ -14,4 +14,6 @@ single-trial samples on a development set. Treat the results as directions, not 
 - [reasoning-effort.md](03-model-optimization/reasoning-effort.md): high vs low reasoning effort. Production stays at
   high.
 - [reference-evidence.md](03-model-optimization/reference-evidence.md): the model cites line ranges, and Lemma fills
-  in the quotes from what its tools showed. Experimental; not merged.
+  in the quotes from what its tools showed. Range references were rejected: they failed held-out validation and
+  enlarged the caller's response. Single-line references matched production on new
+  questions without copy errors, and are adopted as an engineering decision.
