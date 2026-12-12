@@ -51,7 +51,7 @@ like a failure. Constraints that decide validity should come from measured behav
 *why* evidence was rejected, not only whether it was.
 
 ## Current candidate: 25 lines
-25 lines covers every range the model produced in the first evaluation, with margin. It is an experimental candidate,
+25 lines covers every range the model produced in the first evaluation (the longest was 23). It is an experimental candidate,
 not an established optimum, and it was chosen after seeing development results, so it needs held-out validation.
 A per-answer evidence budget (total lines or characters across all references) may suit the caller-cost concern
 better than a per-reference cap. It is not implemented; consider it only if measurement shows a need.
@@ -63,5 +63,5 @@ Only the cap and its instruction changed.
 - References to lines the model had not been shown were still rejected, and none was accepted.
 - Against quoted evidence, median latency was −45%, output −36% and final-turn output −37%. The difference in latency
   from the first evaluation is run-to-run variation, since only the cap changed.
-- References were somewhat wider than under the 10-line cap: mean 9 vs 7.5 lines, about 8% more quoted lines in
-  total. One reference used the full 25 lines. Whether stating the cap encourages wider ranges is untested.
+- References were somewhat wider than under the 10-line cap: mean 9 vs 7.5 lines. There were fewer references, so total quoted lines
+  rose only about 8%. One reference used the full 25 lines. Whether stating the cap encourages wider ranges is untested.
