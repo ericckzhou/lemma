@@ -1,20 +1,59 @@
 # Roadmap
 
+Goal: the smallest trustworthy harness that gets the most practical capability out of Qwen4-35B-A3B for bounded
+repository investigations. Lemma tunes the harness around the model and never changes the model's weights.
+
 Lemma establishes trust in a small local model before it adds capability. `investigate` stays the only MCP tool. The
 model keeps Read, Grep and Glob, and no new internal tool is added until a measured gap justifies it. Each step changes
-one mechanism and is measured against the step before.
+one mechanism and is measured against the step before, under the same limits.
 
 | Phase | Status |
 |---|---|
 | 0. Foundation: read-only MCP server, approved roots, limits, checked citations | done |
-| 1. Baseline: measure Lemma as it ships, on single repository claims | done |
-| 2. Tool trust: record how the model uses Read, Grep and Glob, and where it fails | ongoing |
-| 3. Model optimization: reasoning effort, evidence format | ongoing ([notes](dev-notes/03-model-optimization/)) |
-| 4. Harder and broader questions, repeated trials | planned |
-| 5. Held-out validation on repositories never used in development | planned |
-| 6. Delegation: when a caller should hand work to Lemma, measured end to end | planned |
+| 1. Baseline: measure Lemma as it ships, on single claims and repeated realistic requests ([notes](dev-notes/01-baseline/)) | done |
+| 2. Tool trust: record how the model uses Read, Grep and Glob, and where it fails | done for the tested workload |
+| 3. Model optimization: reasoning effort, evidence format; freeze the strongest validated configuration | ongoing ([notes](dev-notes/03-model-optimization/)) |
+| 4. External harness comparisons on the same model | planned |
+| 5. End-to-end delegation: Claude Code alone vs Claude Code delegating to Lemma | planned |
+| 6. Final independent validation on an untouched repository with frozen questions | planned |
+
+## 1. Reliability baseline
+Repeat production Lemma on realistic delegated requests to measure run-to-run variation in correctness, evidence
+sufficiency, latency, context use and tool behavior. The result sets a repetition policy for later experiments, so
+that a code effect can be told from noise. Failures are kept along with successes.
+
+## 3. Model optimization
+Evaluate low reasoning effort again, this time on current production with realistic requests, against production
+trials run at the same time and under the repetition policy from phase 1. Adopt it only if the evidence supports it.
+Try further optimizations only for a measured problem. The phase ends by freezing the strongest validated
+configuration.
+
+## 4. External harness comparisons
+Compare frozen Lemma with Claude Code, Pi, Qwen Code, OpenCode Explore and, where relevant, the experimental loop that
+inspired Lemma. All harnesses use the same weights, quantization, inference backend, reasoning effort, repository
+snapshots and comparable budgets wherever possible. Native and restricted read-only configurations are reported
+separately: turning off a harness's shell does not make it equivalent to Lemma's security boundary.
+
+Measured: correctness, semantic evidence sufficiency, appropriate abstention, citation integrity, input and output
+tokens, inference requests and tool calls, latency, caller-side response size, and security and permission
+boundaries. Start with small representative comparisons and repeat selectively.
+
+Before this phase, review recent research on harness adapters, which fine-tune model weights for an existing harness,
+for methodology only. Lemma does the reverse: it optimizes the harness for a fixed model. No fine-tuning, and no
+borrowed mechanism without experimental justification.
+
+## 5. End-to-end delegation
+Compare Claude Code investigating directly with Claude Code delegating bounded investigations to Lemma. Measured:
+Claude-side context consumption, verification and fallback costs, local inference cost, end-to-end latency, final
+answer correctness, evidence quality, and how reliably delegation decisions are made. Local token savings alone do not
+count as success.
+
+## 6. Final independent validation
+An untouched repository and frozen questions, reserved now and never used for tuning, test whether Lemma generalizes
+beyond the development data and whether it has measurable advantages over existing harnesses within its intended
+scope. No claim of superiority, novelty or general reliability is made before this evidence exists.
 
 Not planned until a measured failure calls for it: repository maps, symbol lookup, dependency graphs, embeddings,
-multiple agents, automatic summarization.
+multiple agents, automatic summarization, fine-tuning or any other change to the model.
 
 Development history: [dev-notes/INDEX.md](dev-notes/INDEX.md).

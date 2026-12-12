@@ -1,10 +1,14 @@
 # Development notes
 
-Why Lemma is built the way it is, and what measurement has shown so far. Every result here comes from small,
-single-trial samples on a development set. Treat the results as directions, not guarantees.
+Why Lemma is built the way it is, and what measurement has shown so far. Every result here comes from small samples,
+mostly single-trial, on a development set. Treat the results as directions, not guarantees.
 
 ## 00 Foundation
 - [design.md](00-foundation/design.md): principles, trust model, and what was learned from other coding agents.
+
+## 01 Baseline
+- [run-to-run-variability.md](01-baseline/run-to-run-variability.md): how much production Lemma varies between runs
+  of identical code, and the repetition policy that follows.
 
 ## 02 Tool trust
 - [model-tool-use.md](02-tool-trust/model-tool-use.md): how Qwen4-35B-A3B uses Read, Grep and Glob, and its evidence
