@@ -7,7 +7,7 @@ approved_roots = []  # e.g. ['C:\Users\you\Documents\Projects\my-repo']
 adapter = "strata"  # or "openai": any server that speaks /v1/chat/completions
 base_url = "http://127.0.0.1:8081"
 model = "qwen4-35b-a3b-gsq-rco-iq3_s"
-extra_body = { reasoning_effort = "high" }
+extra_body = { reasoning_effort = "low" }
 
 # PROVISIONAL: starting guesses, to be replaced by measured values.
 [limits]

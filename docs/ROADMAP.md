@@ -12,7 +12,7 @@ one mechanism and is measured against the step before, under the same limits.
 | 0. Foundation: read-only MCP server, approved roots, limits, checked citations | done |
 | 1. Baseline: measure Lemma as it ships, on single claims and repeated realistic requests ([notes](dev-notes/01-baseline/)) | done |
 | 2. Tool trust: record how the model uses Read, Grep and Glob, and where it fails | done for the tested workload |
-| 3. Model optimization: reasoning effort, evidence format; freeze the strongest validated configuration | ongoing ([notes](dev-notes/03-model-optimization/)) |
+| 3. Model optimization: reasoning effort, evidence format; freeze the strongest validated configuration | done: evidence format settled (E3); reasoning effort — low adopted after E7 passed 12/12 frozen criteria (2026-12-14) ([notes](dev-notes/03-model-optimization/)) |
 | 4. External harness comparisons on the same model | planned |
 | 5. End-to-end delegation: Claude Code alone vs Claude Code delegating to Lemma | planned |
 | 6. Final independent validation on an untouched repository with frozen questions | planned |
@@ -27,6 +27,13 @@ Evaluate low reasoning effort again, this time on current production with realis
 trials run at the same time and under the repetition policy from phase 1. Adopt it only if the evidence supports it.
 Try further optimizations only for a measured problem. The phase ends by freezing the strongest validated
 configuration.
+
+Result (E7, 2026-12-13/14): low reasoning effort was evaluated against concurrent production trials under the phase-1
+repetition policy and passed all 12 frozen adoption criteria — stage-1 facts 20/22 vs 18-19 for the production
+replicates, 83% vs the 64% floor on the difficult request, no correctness, evidence, malformed-answer or limit
+regressions, output ratio 0.76, median-latency ratio 0.80 (lower in 7/8 same-launch pairs). The phase-1 thin-search
+risk did not appear as lost facts. Production moved to low on 2026-12-14 with owner approval; high remains an explicit
+configuration option. Frozen artifacts and grading: evaluation repository, grades/e7_report.txt.
 
 ## 4. External harness comparisons
 Compare frozen Lemma with Claude Code, Pi, Qwen Code, OpenCode Explore and, where relevant, the experimental loop that

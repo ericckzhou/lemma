@@ -18,8 +18,9 @@ mostly single-trial, on a development set. Treat the results as directions, not 
   lessons.
 
 ## 03 Model optimization
-- [reasoning-effort.md](03-model-optimization/reasoning-effort.md): high vs low reasoning effort. Production stays at
-  high.
+- [reasoning-effort.md](03-model-optimization/reasoning-effort.md): high vs low reasoning effort. E2a kept high on a
+  single trial; E7 (repeated realistic trials) passed all 12 frozen adoption criteria, so production moved to low on
+  2026-12-14; high remains an explicit option.
 - [reference-evidence.md](03-model-optimization/reference-evidence.md): the model cites line ranges, and Lemma fills
   in the quotes from what its tools showed. Range references were rejected: they failed held-out validation and
   enlarged the caller's response. Single-line references matched production on new
