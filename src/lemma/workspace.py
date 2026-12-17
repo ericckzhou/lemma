@@ -329,7 +329,8 @@ class Workspace:
         if not shown:
             return f"(no lines here; the file has {len(lines)})"
         whole = len(shown) == len(lines)
-        out, kept = self._clip(shown, "" if whole else f"\n(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
+        size = f"The file has {len(lines)} line{'s' if len(lines) != 1 else ''}."
+        out, kept = self._clip(shown, f"\n({size})" if whole else f"\n(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
         self._saw(name, hashlib.sha256(raw).hexdigest(), [(n, lines[n - 1]) for n in range(start, start + kept)])
         return out
 
