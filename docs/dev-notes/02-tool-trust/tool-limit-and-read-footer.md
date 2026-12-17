@@ -18,6 +18,17 @@ the numbers as directions, not estimates.
 
 - Lemma alone, called over an in-memory MCP transport, local Qwen4-35B-A3B on Strata 0.1.77 at low reasoning effort,
   262K context. Each arm imports its own Lemma tree, one worker process per trial.
+- **Tested configurations vs shipped defaults.** The limits were harness settings, not Lemma's defaults:
+
+  | Limit | Tested | Shipped default |
+  | --- | --- | --- |
+  | `max_tool_calls` | 12 (e45), 4 (e4s) | 25 |
+  | `max_output_tokens` per request | 1,024 | 16,000 |
+  | `max_seconds` | at most 55 per trial | 300 |
+  | `context_budget` | 262,144 | 100,000 |
+  | reasoning effort | low | low |
+
+  The shipped configuration itself was not run in these series. L2 and L6 are always on in the shipped build.
 - Arms differ by exactly one mechanism: base (hardening phase 1 + Grep missing-path fix), base + L2, base + L2 + L6.
 - Two series, each with its pilot and its full run on separate fresh Strata launches (no requests, empty cache):
   - **e45**, cap 12: base vs L2 (E4, no-regression check) and L2 vs L2 + L6 (E5). 270/270 trials valid.
@@ -87,4 +98,7 @@ when unused. Correct 85 → 87 of 90 (+0.02, 95% interval 0.00 to 0.06); correct
 - Keep L2: at the cap it turns empty results into verified answers or explicit abstentions, at about one cached
   request. Watch for wrong values in final-turn answers (1 in 26 here).
 - Ship L6: it removes the one recurring citation defect seen on this slate at no measured cost.
-- Not yet measured: L2 on harder development questions at caps 12 and 25 (deferred).
+- Not yet measured: L2 on harder development questions at caps 12 and 25 (deferred), and how often the shipped cap
+  of 25 is reached in real use.
+- Before the final independent validation, the grader must score an abstention on an answerable question as
+  incorrect only, not also as an unsupported value. Historical results stay as recorded.

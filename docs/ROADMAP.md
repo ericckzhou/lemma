@@ -17,6 +17,12 @@ one mechanism and is measured against the step before, under the same limits.
 | 5. End-to-end delegation: Claude Code alone vs Claude Code delegating to Lemma | planned |
 | 6. Final independent validation on an untouched repository with frozen questions | planned |
 
+**Feature freeze (2026-12-17).** Lemma is frozen pending practical validation through Axiom: no new features, no
+refactors and no new experiment series until that validation reports. The shipped build includes the tool-call-limit
+final turn and the whole-file Read line count ([notes](dev-notes/02-tool-trust/tool-limit-and-read-footer.md)), with
+the default limits unchanged (`max_tool_calls = 25`). Deferred: the harder development questions at tool-call caps 12
+and 25, and phase 6.
+
 ## 1. Reliability baseline
 Repeat production Lemma on realistic delegated requests to measure run-to-run variation in correctness, evidence
 sufficiency, latency, context use and tool behavior. The result sets a repetition policy for later experiments, so
@@ -61,6 +67,11 @@ count as success.
 An untouched repository and frozen questions, reserved now and never used for tuning, test whether Lemma generalizes
 beyond the development data and whether it has measurable advantages over existing harnesses within its intended
 scope. No claim of superiority, novelty or general reliability is made before this evidence exists.
+
+Prerequisites, recorded 2026-12-17: the repository first reserved for this phase was exposed to proactive Lemma runs
+and no longer qualifies, so a new untouched repository and question set are needed; and the grader must score an
+abstention on an answerable question as incorrect only, not also as an unsupported value (historical results are
+not rescored).
 
 Not planned until a measured failure calls for it: repository maps, symbol lookup, dependency graphs, embeddings,
 multiple agents, automatic summarization, fine-tuning or any other change to the model.
