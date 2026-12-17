@@ -20,6 +20,9 @@ mostly single-trial, on a development set. Treat the results as directions, not 
 - [toolset-evidence.md](02-tool-trust/toolset-evidence.md): what the tool traces show, the latency model, why
   no new tool is justified, and the Grep overflow summary experiment (rejected for the current scope) with its
   lessons.
+- [tool-limit-and-read-footer.md](02-tool-trust/tool-limit-and-read-footer.md): the final turn at the tool-call cap
+  (no regression at 12; at cap 4 correct-with-valid-citations +0.23) and the whole-file Read line count (removed the
+  end-of-file off-by-one citation); both merged.
 
 ## 03 Model optimization
 - [reasoning-effort.md](03-model-optimization/reasoning-effort.md): high vs low reasoning effort. E2a kept high on a
