@@ -26,3 +26,16 @@ Observations from about 40 evaluated single-claim investigations. Small samples.
 ## Time
 - Inference is about 97% of an investigation's time; tool execution is negligible.
 - Lemma's estimate of context size (characters ÷ 3) is within about ±9% of the server's token count.
+
+## Abstention and how a question is worded
+- When the repository cannot settle a claim about the current state of an installation (the owner's settings,
+  what has happened on their machine, what an outside service holds), the model sometimes answers from the
+  mechanism instead. It reads a default as the current value, or "the code would store it here" as "it is stored".
+- An evaluation that told the model to begin with "true or false" made this worse. Allowing "unknown" as well
+  raised correct abstention on new questions from 4 of 6 to 6 of 6, with no abstentions on answerable questions and
+  no loss of evidence quality. Single trial; same repository.
+- Adding guidance on implemented behaviour versus actual state also worked, but sometimes produced "unknown" while
+  leaving the status as answered, which would mislead a caller who reads the status.
+- The binary instruction existed only in the evaluation harness. Lemma's own prompt already offers an
+  "insufficient" status, and no real delegation request so far has been phrased as true or false. So production was
+  not changed.

@@ -1,19 +1,27 @@
 import json
+from functools import partial
 
+import anyio
 import pytest
 from conftest import FakeModel, answer, finding
 
 from lemma.config import Limits
+from lemma.deadline import Deadline
 from lemma.inference import Completion, ContextOverflow, InferenceError, InferenceTimeout, Message, Unavailable
+from lemma import loop
 from lemma.loop import investigate
 from lemma.runlog import RunLog
 
 READ = [("Read", {"path": "src/app.py"})]
 
 
-def run(ws, *replies, questions=("What is the timeout?",), log=lambda e: None, cancelled=lambda: False, **limits):
+def run(ws, *replies, questions=("What is the timeout?",), log=lambda e: None, cancelled=False, **limits):
     model = FakeModel(*replies)
-    return investigate(list(questions), ws, model, Limits(**limits), log, cancelled), model
+    limits = Limits(**limits)
+    deadline = Deadline(limits.max_seconds)
+    if cancelled:
+        deadline.cancel()
+    return anyio.run(partial(investigate, list(questions), ws, model, limits, log, deadline=deadline)), model
 
 
 def test_reads_then_answers(ws):
@@ -22,19 +30,39 @@ def test_reads_then_answers(ws):
     assert (r.stats.requests, r.stats.tool_calls, r.stats.input_tokens, r.stats.peak_context) == (2, 1, 200, 100)
     tool = model.seen[1][-1]
     assert (tool.role, tool.tool_call_id) == ("tool", "c0") and "3\tTIMEOUT = 45" in tool.content
+    assert r.findings[0].evidence[0].quote == "TIMEOUT = 45"  # copied by Lemma, not by the model
 
 
 @pytest.mark.parametrize("text", ["```json\n{}\n```", "I found {this}. Here it is: {} Done."])
 def test_accepts_fences_and_prose(ws, text):
-    assert run(ws, text.replace("{}", answer(finding())))[0].references_valid
+    assert run(ws, READ, text.replace("{}", answer(finding())))[0].references_valid
 
 
-@pytest.mark.parametrize("change", [{"file": "src/nope.py"}, {"line": 99}, {"line": 0}, {"quote": "TIMEOUT = 30"}, {"quote": "T"}, {"file": ".env", "line": 1, "quote": "SECRET=hunter2"},
-                                    {"file": "../../outside.txt", "line": 1, "quote": "SECRET outside"}])
+@pytest.mark.parametrize("change", [{"file": "src/nope.py"}, {"line": 99}, {"line": 0}, {"line": -1},
+                                    {"file": "README.md", "line": 1}, {"file": ".env", "line": 1}, {"file": "../../outside.txt", "line": 1}])
 def test_bad_evidence_is_caught(ws, change):
-    r, _ = run(ws, answer(finding(**change)))
+    r, _ = run(ws, READ, answer(finding(**change)))
     assert r.outcome == "done" and not r.references_valid
-    assert r.findings[0].evidence[0].problem and r.warnings
+    assert r.findings[0].evidence[0].problem and r.warnings and not r.findings[0].evidence[0].quote
+
+
+def test_a_quote_the_model_adds_is_ignored(ws):
+    old = {"question": 1, "status": "answered", "answer": "45", "evidence": [{"file": "src/app.py", "line": 3, "quote": "TIMEOUT = 30"}]}
+    r, _ = run(ws, READ, answer(old))
+    assert r.references_valid and r.findings[0].evidence[0].quote == "TIMEOUT = 45"
+
+
+def test_several_references_are_checked_one_by_one(ws):
+    refs = [{"file": "src/app.py", "line": n} for n in (6, 7, 3)] + [{"file": "README.md", "line": 1}]
+    r, _ = run(ws, READ, answer({"question": 1, "status": "answered", "answer": "45", "evidence": refs}))
+    got = [(e.line, e.quote, e.valid) for e in r.findings[0].evidence]
+    assert got == [(6, "def timeout():", True), (7, "    return TIMEOUT", True), (3, "TIMEOUT = 45", True), (1, "", False)]
+    assert not r.references_valid  # one unseen line is enough
+
+
+def test_response_keeps_production_evidence_fields(ws):
+    r, _ = run(ws, READ, answer(finding()))
+    assert set(r.model_dump()["findings"][0]["evidence"][0]) == {"file", "line", "quote", "valid", "problem"}
 
 
 def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
@@ -43,7 +71,7 @@ def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
 
 
 def test_missing_and_extra_answers(ws):
-    r, _ = run(ws, answer(finding(1), finding(1), finding(7)), questions=("a", "b"), max_questions=2)
+    r, _ = run(ws, READ, answer(finding(1), finding(1), finding(7)), questions=("a", "b"), max_questions=2)
     assert r.unanswered == [2] and not r.references_valid and len(r.findings) == 1 and len(r.warnings) == 2
 
 
@@ -60,11 +88,13 @@ def test_question_limit(ws, count):
 
 
 def test_bad_tool_calls_come_back_as_errors(ws):
-    bad = [("Bash", {"command": "dir"}), ("Read", "not json"), ("Read", "[1]"), ("Read", {"file": "x"}), ("Read", {"path": "../../outside.txt"}),
+    bad = [("Bash", {"command": "dir"}), ("close", {}), (["Read"], {}),
+           ("Read", "not json"), ("Read", "[1]"), ("Read", {"file": "x"}), ("Read", {"path": "../../outside.txt"}),
            ("Grep", {"pattern": "45", "path": None, "glob": None})]
     r, model = run(ws, bad, answer(finding()))
-    out = [m.content for m in model.seen[1] if m.role == "tool"]
-    assert all(o.startswith("Error") for o in out[:5]) and out[5].startswith("src/app.py:3")
+    *errors, match = [m.content for m in model.seen[1] if m.role == "tool"]
+    assert len(errors) == len(bad) - 1 and all(o.startswith("Error") for o in errors)
+    assert match.startswith("src/app.py:3")
     assert r.stats.refused_calls == 1 and r.outcome == "done"
 
 
@@ -75,16 +105,66 @@ def test_tool_call_limit_holds_within_one_turn(ws):
 
 def test_endless_calls_end(ws):
     r, _ = run(ws, READ, max_tool_calls=4)
-    assert r.outcome == "limit_tool_calls" and r.stats.requests == 5
+    assert r.outcome == "limit_tool_calls" and r.stats.requests == 6 and r.stats.tool_calls == 4 and not r.findings
+
+
+class ToolsSeen(FakeModel):
+    def prepare(self, messages, tools):
+        self.tools = [*getattr(self, "tools", []), [t.name for t in tools]]
+        return super().prepare(messages, tools)
+
+
+def test_answer_after_the_tool_call_limit_is_kept_and_says_it_was_capped(ws):
+    model = ToolsSeen(READ * 5, answer(finding()))
+    r = anyio.run(partial(investigate, ["What is the timeout?"], ws, model, Limits(max_tool_calls=3)))
+    assert r.outcome == "limit_tool_calls" and r.stats.tool_calls == 3 and r.stats.requests == 2
+    assert r.findings[0].evidence[0].valid and r.references_valid and r.error is None
+    assert any("tool-call limit was reached" in w for w in r.warnings)
+    final = model.seen[1]
+    calls = [c.id for c in final[2].tool_calls]
+    assert [m.tool_call_id for m in final[3:8]] == calls and [m.content for m in final[6:8]] == [loop.NOT_RUN] * 2
+    assert final[-1].role == "user" and final[-1].content == loop.FINAL
+    assert model.tools[0] == model.tools[1] == ["Read", "Grep", "Glob"]
+
+
+def test_unreadable_final_reply_still_says_which_cap(ws):
+    r, _ = run(ws, READ * 2, "no json here", max_tool_calls=1)
+    assert r.outcome == "limit_tool_calls" and not r.findings and r.error.startswith("after the tool-call limit")
+
+
+def test_final_turn_cites_only_what_was_read(ws):
+    r, _ = run(ws, [("Glob", {"pattern": "**/*.py"}), *READ], answer(finding()), max_tool_calls=1)
+    assert r.outcome == "limit_tool_calls" and not r.findings[0].evidence[0].valid and not r.references_valid
+
+
+def test_final_turn_keeps_the_aggregate_output_limit(ws):
+    r, _ = run(ws, READ * 2, answer(finding()), max_tool_calls=1, max_total_output_tokens=10)
+    assert r.outcome == "truncated" and r.stats.requests == 1 and not r.findings
+
+
+class SlowSecondReply(FakeModel):
+    async def complete(self, prompt, max_tokens, deadline):
+        if self.seen:
+            await anyio.sleep(5)
+        return await super().complete(prompt, max_tokens, deadline)
+
+
+def test_final_turn_keeps_the_original_deadline(ws):
+    model = SlowSecondReply(READ * 2, answer(finding()))
+    r = anyio.run(partial(investigate, ["What is the timeout?"], ws, model, Limits(max_tool_calls=1, max_seconds=0.5)))
+    assert r.outcome == "limit_time" and r.stats.requests == 2 and not r.findings
 
 
 def test_time_limit_and_cancel(ws):
     assert run(ws, READ, max_seconds=1e-9)[0].outcome == "limit_time"
-    assert run(ws, READ, cancelled=lambda: True)[0].outcome == "cancelled"
+    assert run(ws, READ, cancelled=True)[0].outcome == "cancelled"
 
 
 def test_context_budget_stops_before_the_next_request(ws):
-    r, _ = run(ws, READ, answer(finding()), context_budget=105)
+    events = []
+    run(ws, READ, answer(finding()), log=events.append)
+    first_prompt = next(event["prompt_tokens"] for event in events if event["event"] == "inference")
+    r, _ = run(ws, READ, answer(finding()), context_budget=first_prompt + 32)
     assert r.outcome == "limit_context" and r.stats.requests == 1
 
 
@@ -111,9 +191,29 @@ def test_run_log(ws, tmp_path):
     (path,) = (tmp_path / "logs").iterdir()
     events = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
     assert [e["event"] for e in events] == ["start", "inference", "tool", "inference", "end"]
-    assert events[-1]["run_id"] == r.run_id and events[0]["limits"]["max_questions"] == 1
+    assert events[-1]["run_id"] == r.run_id and events[0]["max_questions"] == 1
 
 
 def test_unwritable_log_does_not_lose_the_answer(ws, tmp_path):
     (tmp_path / "file").write_text("")
     assert run(ws, answer(finding()), log=RunLog(tmp_path / "file"))[0].outcome == "done"
+
+
+def test_search_omissions_survive_into_report_without_invalidating_citations(ws):
+    r, _ = run(ws, [("Grep", {"pattern": "TIMEOUT"})], answer(finding()))
+    assert r.references_valid
+    assert any(w.startswith("Grep: INCOMPLETE:") for w in r.warnings)
+
+
+def test_evidence_verification_reads_once_across_findings(ws, monkeypatch):
+    original = ws.read_digest
+    reads = []
+
+    def read_digest(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(ws, "read_digest", read_digest)
+    r, _ = run(ws, READ, answer(finding(1), finding(2, file="./src/app.py", line=7)),
+               questions=("first", "second"), max_questions=2)
+    assert r.references_valid and reads == ["src/app.py"]

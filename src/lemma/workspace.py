@@ -1,19 +1,25 @@
 """Read-only access to one approved repository. Everything the model can touch goes through here."""
 
+import hashlib
 import os
+import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
 import regex
 
-from .config import Settings
+from . import _filesystem
+from .config import DEFAULT_DENIED, Settings
 
 MAX_FILE_BYTES = 5_000_000
 MAX_LINE = 500  # characters of one line shown to the model
 MAX_MATCHES = 250
 GREP_SECONDS = 10.0
+_READ_CHUNK = 65536
 
 
 class ToolError(Exception):
@@ -24,88 +30,317 @@ class Refused(ToolError):
     """The request reached outside the boundary."""
 
 
+class _SearchTimeout(Exception):
+    pass
+
+
+@dataclass
+class _Coverage:
+    policy: int = 0
+    failed: int = 0
+    unread: int = 0
+    hidden: int = 0
+    clipped_lines: int = 0
+    caps: int = 0
+    timed_out: int = 0
+
+    def summary(self) -> str:
+        reasons = [f"{count} {label}" for count, label in (
+            (self.policy, "policy exclusions"),
+            (self.failed, "access or traversal failures"),
+            (self.unread, "binary, oversized, or unreadable files"),
+            (self.hidden, "results omitted by the character limit"),
+            (self.clipped_lines, "matching lines shortened"),
+            (self.caps, "match or character limits reached"),
+            (self.timed_out, "tool-local timeouts"),
+        ) if count]
+        return "INCOMPLETE: " + "; ".join(reasons) + "." if reasons else ""
+
+    def add(self, other: "_Coverage") -> None:
+        for key, count in vars(other).items():
+            setattr(self, key, getattr(self, key) + count)
+
+
 def _matches(name: str, patterns: list[str]) -> bool:
     return any(fnmatch(name.lower(), p.lower()) for p in patterns)
 
 
 class Workspace:
-    def __init__(self, root: str | Path, settings: Settings) -> None:
-        self.denied, self.skipped, self.max_chars = settings.denied, settings.skipped, settings.limits.max_tool_chars
-        # Checked before anything resolves it: just looking up a network path can send this account's sign-in to that server.
-        if str(root).replace("\\", "/").startswith("//") or not Path(root).is_absolute():
-            raise Refused("root must be an absolute path on this computer")
-        self.root = Path(root).resolve()
-        home = next((r for r in (a.resolve() for a in settings.approved_roots) if self.root.is_relative_to(r)), None)
-        if home is None or any(_matches(p, self.denied) for p in self.root.relative_to(home).parts):
+    def __init__(self, root: str | Path, settings: Settings, *, check: Callable[[], float] = lambda: float("inf")) -> None:
+        self._check = check
+        check()
+        self.denied = list(dict.fromkeys((*DEFAULT_DENIED, *settings.denied)))
+        self.skipped, self.max_chars = settings.skipped, settings.limits.max_tool_chars
+        self.search_omissions = self.search_caps = 0
+        self.search_coverage: dict[str, _Coverage] = {}
+        self.files_read = self.bytes_read = 0
+        # Lines this run showed in full, with the digest of the text they came from.
+        self.seen: dict[str, dict[int, tuple[str, str]]] = {}
+        self.root = self._absolute(root)
+        approved = []
+        for path in settings.approved_roots:
+            check()
+            approved.append(self._absolute(path))
+        anchor = max((p for p in approved if self.root.is_relative_to(p)), key=lambda p: len(p.parts), default=None)
+        if anchor is None:
             raise Refused("root is not inside an approved folder")
-        if not self.root.is_dir():
-            raise ToolError("root is not a folder")
+        suffix = self.root.relative_to(anchor).parts
+        with ExitStack() as chain:
+            with self._filesystem_errors():
+                check()
+                home = chain.enter_context(_filesystem.open_root(str(anchor)))
+                check()
+                if not home.directory:
+                    raise ToolError("approved root is not a folder")
+                if os.name == "nt":
+                    for part in home.path.split("\\")[3:]:  # components after the native volume name
+                        self._authorize_name(part)
+                self._root, _ = self._descend(chain, home, suffix, directory=True)
+                if not self._root.directory:
+                    raise ToolError("root is not a folder")
+            self._chain = chain.pop_all()
 
-    def resolve(self, path: str) -> Path:
-        """A model-supplied path as a real one inside the root, links followed. Raises Refused if it leads elsewhere."""
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self) -> None:
+        self._chain.close()
+
+    def _authorize_name(self, name: str, *, native_root: bool = False) -> None:
+        if (not name or any(ch in name for ch in ("\0", "/", ":"))
+                or ("\\" in name and (os.name == "nt" or not native_root))
+                or name in (".", "..") or _matches(name, self.denied)):
+            raise Refused("that path is off limits")
+        if os.name == "nt" and (name.endswith((".", " ")) or os.path.isreserved(name)
+                               or any(0xD800 <= ord(ch) <= 0xDFFF for ch in name)):
+            raise Refused("that Windows path is off limits")
+
+    def _absolute(self, value: str | Path) -> Path:
+        raw = str(value)
+        if os.name == "nt":
+            raw = raw.replace("\\", "/")
+        # This is deliberately lexical. Resolving a network path can send this account's sign-in.
+        if raw.startswith("//") or (os.name == "nt" and not re.match(r"^[A-Za-z]:/", raw)):
+            raise Refused("root must be an absolute path on this computer")
+        path = Path(raw)
+        if not path.is_absolute():
+            raise Refused("root must be an absolute path on this computer")
+        for part in path.parts[1:]:
+            self._authorize_name(part, native_root=True)
+        return path
+
+    def _relative(self, path: str) -> tuple[str, ...]:
         path = str(path).replace("\\", "/")
-        if path.startswith("/") or ":" in path:  # ":" covers drives and NTFS streams (".env::$DATA")
+        if path.startswith("/") or ":" in path:
             raise Refused("use a path relative to the repository root")
+        parts: list[str] = []
+        for part in path.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    raise Refused("path is outside the repository")
+                parts.pop()
+            else:
+                self._authorize_name(part)
+                parts.append(part)
+        return tuple(parts)
+
+    @staticmethod
+    @contextmanager
+    def _filesystem_errors():
         try:
-            p = (self.root / path).resolve()
-        except (OSError, ValueError) as exc:
-            raise ToolError("not a usable path") from exc
-        if not p.is_relative_to(self.root):
-            raise Refused("path is outside the repository")
-        if any(_matches(part, self.denied) for part in p.relative_to(self.root).parts):
-            raise Refused("that file is off limits")
-        return p
+            yield
+        except _filesystem.UnsafePath as exc:
+            raise Refused(str(exc)) from exc
+        except OSError as exc:
+            raise ToolError("no such file or folder, or access was refused") from exc
 
-    def name(self, p: Path) -> str:
-        return p.relative_to(self.root).as_posix()
+    def _descend(self, chain: ExitStack, parent, parts: tuple[str, ...], *,
+                 data: bool = False, directory: bool = False):
+        actual: list[str] = []
+        self._check()
+        for i, part in enumerate(parts):
+            if not parent.directory:
+                raise ToolError("no such file or folder")
+            self._authorize_name(part)
+            last = i == len(parts) - 1
+            parent = chain.enter_context(parent.child(part, data=data and last, directory=directory or not last))
+            self._check()
+            self._authorize_name(parent.name)
+            actual.append(parent.name)
+        return parent, "/".join(actual)
 
-    def text(self, p: Path) -> str:
-        if not p.is_file():
-            raise ToolError("no such file")
-        if p.stat().st_size > MAX_FILE_BYTES:
-            raise ToolError("file is too large")
-        data = p.read_bytes()
-        if b"\0" in data[:4096]:
-            raise ToolError("not a text file")
-        return data.decode("utf-8", "replace")
+    @contextmanager
+    def _open(self, parts: tuple[str, ...], *, data: bool = False, directory: bool = False):
+        with ExitStack() as chain, self._filesystem_errors():
+            yield self._descend(chain, self._root, parts, data=data, directory=directory)
 
-    def files(self, base: Path) -> Iterator[Path]:
-        for folder, dirs, names in os.walk(base, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if not _matches(d, self.denied + self.skipped))
-            for n in sorted(names):
-                try:
-                    p = self.resolve(self.name(Path(folder) / n))  # again for each file: a link may point outside
-                except ToolError:
+    def _read_bytes(self, path: str) -> tuple[str, bytearray]:
+        with self._open(self._relative(path), data=True) as (file, name):
+            if file.directory:
+                raise ToolError("no such file")
+            if file.size > MAX_FILE_BYTES:
+                raise ToolError("file is too large")
+            payload = bytearray()
+            self.files_read += 1
+            # Bound the bytes actually read even if the file grows after the handle's size check.
+            while True:
+                self._check()
+                chunk = file.read(min(_READ_CHUNK, MAX_FILE_BYTES + 1 - len(payload)))
+                self._check()
+                if not chunk:
+                    break
+                self.bytes_read += len(chunk)
+                payload.extend(chunk)
+                if len(payload) > MAX_FILE_BYTES:
+                    raise ToolError("file is too large")
+            if b"\0" in payload[:4096]:
+                raise ToolError("not a text file")
+            return name, payload
+
+    def read_digest(self, path: str) -> tuple[str, str]:
+        name, raw = self._read_bytes(path)
+        return name, hashlib.sha256(raw).hexdigest()
+
+    def _saw(self, name: str, digest: str, lines: list[tuple[int, str]]) -> None:
+        for n, line in lines:
+            if len(line) <= MAX_LINE:  # a line shown cut was not seen in full
+                self.seen.setdefault(name, {})[n] = (line, digest)
+
+    def observed_name(self, path: str, folded: set[str]) -> str:
+        parts = self._relative(path)
+        name = "/".join(parts)
+        if os.name == "nt" and name not in self.seen and name.lower() in folded:
+            # Resolve alternate case through authorized metadata. Case-sensitive NTFS
+            # directories can contain distinct files whose names fold to the same key.
+            with self._open(parts) as (_, actual):
+                return actual
+        return name
+
+    def files(self, base: tuple[str, ...], coverage: _Coverage, check: Callable[[], object]) -> Iterator[str]:
+        pending = [base]
+        while pending:
+            check()
+            folder = pending.pop()
+            try:
+                with self._open(folder, directory=True) as (directory, _):
+                    entries = []
+                    with closing(directory.entries()) as source:
+                        for entry in source:
+                            check()
+                            entries.append(entry)
+                    entries.sort(key=lambda entry: entry.name)
+            except Refused:
+                coverage.policy += 1
+                continue
+            except ToolError:
+                coverage.failed += 1
+                continue
+            subdirs = []
+            for entry in entries:
+                check()
+                path = (*folder, entry.name)
+                if entry.excluded:
+                    coverage.policy += 1
                     continue
-                if p.is_file():
-                    yield p
+                try:
+                    self._authorize_name(entry.name)
+                    directory = entry.directory
+                    if directory is not True:
+                        with self._open(path) as (file, name):
+                            if directory is False and file.directory:
+                                coverage.failed += 1
+                                continue
+                            directory = file.directory
+                    if directory:
+                        if _matches(entry.name, self.skipped):
+                            coverage.policy += 1
+                        else:
+                            subdirs.append(path)
+                        continue
+                except Refused:
+                    coverage.policy += 1
+                    continue
+                except ToolError:
+                    coverage.failed += 1
+                    continue
+                yield name
+            pending.extend(reversed(subdirs))
+
+    def _record_search(self, tool: str, coverage: _Coverage) -> None:
+        self.search_coverage.setdefault(tool, _Coverage()).add(coverage)
+        self.search_omissions += coverage.policy + coverage.failed + coverage.unread + coverage.hidden
+        self.search_caps += coverage.caps + coverage.timed_out
+
+    def search_warnings(self) -> list[str]:
+        return [f"{tool}: {coverage.summary()}" for tool, coverage in sorted(self.search_coverage.items())
+                if coverage.summary()]
+
+    def _search_result(self, tool: str, lines: list[str], empty: str, coverage: _Coverage) -> tuple[str, int]:
+        size = sum(len(line) + 1 for line in lines) - bool(lines)
+        if size > self.max_chars or (coverage.summary() and size + len(coverage.summary()) + 3 > self.max_chars):
+            coverage.caps += 1
+            # Reserve space for the largest possible marker before deciding which lines are visible.
+            coverage.hidden = len(lines)
+            room = self.max_chars - len(coverage.summary()) - 3
+            size = 0
+            kept = 0
+            for line in lines:
+                self._check()
+                if size + len(line) + bool(kept) > room:
+                    break
+                size += len(line) + bool(kept)
+                kept += 1
+            coverage.hidden = len(lines) - kept
+        else:
+            kept = len(lines)
+        self._record_search(tool, coverage)
+        body = "\n".join(lines[:kept]) if lines else empty
+        marker = coverage.summary()
+        if marker:
+            if not body:
+                return f"({marker})", kept
+            return f"{body}\n({marker})", kept
+        return body, kept
+
 
     # ---- the tools. Anything left out of a result is said in the result: a silent cut reads as proof of absence.
 
-    def _clip(self, lines: list[str], note: str = "") -> str:
+    def _clip(self, lines: list[str], note: str = "") -> tuple[str, int]:
+        """The result text, and how many of `lines` it holds."""
         size = 0
         for i, line in enumerate(lines):
+            self._check()
             size += len(line) + 1
             if size > self.max_chars:
-                return "\n".join(lines[:i]) + f"\n(INCOMPLETE: {len(lines) - i} more lines not shown. Narrow the request.)" + note
-        return "\n".join(lines) + note
+                return "\n".join(lines[:i]) + f"\n(INCOMPLETE: {len(lines) - i} more lines not shown. Narrow the request.)" + note, i
+        return "\n".join(lines) + note, len(lines)
 
     def read(self, path: str, offset: int = 1, limit: int = 2000) -> str:
-        lines = self.text(self.resolve(path)).splitlines()
+        name, raw = self._read_bytes(path)
+        lines = raw.decode("utf-8", "replace").splitlines()
         start, count = max(int(offset), 1), max(int(limit), 1)
         shown = [f"{n}\t{x[:MAX_LINE]}{' (line cut)' if len(x) > MAX_LINE else ''}"
                  for n, x in enumerate(lines[start - 1:start - 1 + count], start)]
         if not shown:
             return f"(no lines here; the file has {len(lines)})"
         whole = len(shown) == len(lines)
-        return self._clip(shown, "" if whole else f"\n(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
+        out, kept = self._clip(shown, "" if whole else f"\n(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
+        self._saw(name, hashlib.sha256(raw).hexdigest(), [(n, lines[n - 1]) for n in range(start, start + kept)])
+        return out
 
     def glob(self, pattern: str) -> str:
         pattern = str(pattern).replace("\\", "/")
         if pattern.startswith("/") or ":" in pattern or ".." in pattern:
             raise Refused("use a pattern relative to the repository root")
-        names = [n for n in map(self.name, self.files(self.root)) if PurePosixPath(n).full_match(pattern, case_sensitive=False)]
-        return self._clip(names) if names else "No files found."
+        coverage = _Coverage()
+        names = [n for n in self.files((), coverage, self._check)
+                 if PurePosixPath(n).full_match(pattern, case_sensitive=False)]
+        return self._search_result("Glob", names, "No files found in the searched scope.", coverage)[0]
 
     def grep(self, pattern: str, path: str = ".", glob: str | None = None, ignore_case: bool = False) -> str:
         if len(pattern) > 500:
@@ -114,35 +349,70 @@ class Workspace:
             rx = regex.compile(pattern, regex.IGNORECASE if ignore_case else 0)
         except regex.error as exc:
             raise ToolError(f"bad pattern: {exc}") from exc
-        base = self.resolve(path)
-        if not base.exists():
-            raise ToolError("no such file or folder")
-        found, unread, end = [], 0, time.monotonic() + GREP_SECONDS
-        for p in [base] if base.is_file() else self.files(base):
-            n = self.name(p)
-            if glob and not self._wanted(n, glob):
-                continue
-            try:
-                lines = self.text(p).splitlines()
-            except (ToolError, OSError):
-                unread += 1
-                continue
-            for i, line in enumerate(lines, 1):
-                left = end - time.monotonic()
-                try:
-                    if left <= 0:
-                        raise TimeoutError
-                    hit = rx.search(line, timeout=left)
-                except TimeoutError:
-                    raise ToolError("the search took too long; simplify the pattern or search fewer files") from None
-                if hit:
-                    found.append(f"{n}:{i}:{line[:MAX_LINE]}")
-                    if len(found) >= MAX_MATCHES:
-                        return self._clip(found, f"\n(INCOMPLETE: stopped at {MAX_MATCHES} matches. Narrow the search.)")
-        note = f"\n({unread} binary or very large files were not searched.)" if unread else ""
-        if found:
-            return self._clip(found, note)
-        return ("No matches found." if ignore_case else "No matches found (case-sensitive; set ignore_case to widen).") + note
+        coverage = _Coverage()
+        end = time.monotonic() + GREP_SECONDS
+
+        def search_time() -> float:
+            left = min(end - time.monotonic(), self._check())
+            if left <= 0:
+                raise _SearchTimeout
+            return left
+
+        base = self._relative(path)
+        try:
+            with self._open(base) as (node, name):
+                candidates = self.files(base, coverage, search_time) if node.directory else iter((name,))
+        except Refused:
+            raise
+        except ToolError as exc:
+            coverage.failed += 1
+            self._record_search("Grep", coverage)
+            raise ToolError(f"{exc} ({coverage.summary()})") from exc  # the same reason Read gives, never a path
+
+        found: list[str] = []
+        hits: list[tuple[str, str, int, str]] = []
+        try:
+            with closing(candidates) if hasattr(candidates, "close") else nullcontext(candidates):
+                for n in candidates:
+                    search_time()
+                    if glob and not self._wanted(n, glob):
+                        continue
+                    try:
+                        n, raw = self._read_bytes(n)
+                    except Refused:
+                        coverage.policy += 1
+                        continue
+                    except (ToolError, OSError):
+                        coverage.unread += 1
+                        continue
+                    digest = None
+                    for i, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+                        try:
+                            hit = rx.search(line, timeout=search_time())
+                        except TimeoutError:
+                            self._check()
+                            raise _SearchTimeout from None
+                        if hit:
+                            cut = len(line) > MAX_LINE
+                            coverage.clipped_lines += cut
+                            found.append(f"{n}:{i}:{line[:MAX_LINE]}" + (" (line cut)" if cut else ""))
+                            if digest is None:
+                                digest = hashlib.sha256(raw).hexdigest()
+                            hits.append((n, digest, i, line))
+                            if len(found) >= MAX_MATCHES:
+                                coverage.caps += 1
+                                break
+                    if coverage.caps:
+                        break
+        except _SearchTimeout:
+            coverage.timed_out += 1
+        empty = ("No matches found in the searched scope." if ignore_case
+                 else "No matches found in the searched scope (case-sensitive; set ignore_case to widen).")
+        out, kept = self._search_result("Grep", found, empty, coverage)
+        for n, digest, i, line in hits[:kept]:
+            self._saw(n, digest, [(i, line)])
+        return out
+
 
     @staticmethod
     def _wanted(name: str, glob: str) -> bool:

@@ -1,32 +1,44 @@
-"""Checks that cited lines are real. It can't tell whether they support the answer."""
-
-import re
+"""Verify observed quotes against one fresh authorized byte digest per cited file."""
 
 from .schemas import CheckedEvidence, Evidence
 from .workspace import ToolError, Workspace
 
-TOLERANCE = 3  # how many lines a quote may sit from the line cited
-MIN_QUOTE = 4
 
+class Verifier:
+    def __init__(self, ws: Workspace) -> None:
+        self.ws = ws
+        self.folded = {name.lower() for name in ws.seen}
+        self.names: dict[str, str] = {}
+        self.files: dict[str, tuple[str | None, str | None]] = {}
 
-def _norm(s: str) -> str:
-    return " ".join(s.split())
+    def check(self, e: Evidence) -> CheckedEvidence:
+        quote, problem = self._check(e)
+        return CheckedEvidence(file=e.file, line=e.line, quote=quote, valid=problem is None, problem=problem)
+
+    def _check(self, e: Evidence) -> tuple[str, str | None]:
+        try:
+            if e.file not in self.names:
+                self.names[e.file] = self.ws.observed_name(e.file, self.folded)
+            name = self.names[e.file]
+        except (ToolError, OSError) as exc:
+            return "", str(exc)
+        shown = self.ws.seen.get(name, {}).get(e.line)
+        if shown is None:
+            return "", f"line {e.line} was not shown to the model in full"
+        if name not in self.files:
+            try:
+                current_name, digest = self.ws.read_digest(name)
+                self.files[name] = (digest, None) if current_name == name else (None, "the cited file changed identity")
+            except (ToolError, OSError) as exc:
+                self.files[name] = (None, str(exc))
+        now, problem = self.files[name]
+        if problem is not None:
+            return "", problem
+        quote, digest = shown
+        if digest != now:
+            return "", "the file changed after the model read it"
+        return quote, None
 
 
 def check(e: Evidence, ws: Workspace) -> CheckedEvidence:
-    problem = _problem(e, ws)
-    return CheckedEvidence(**e.model_dump(), valid=problem is None, problem=problem)
-
-
-def _problem(e: Evidence, ws: Workspace) -> str | None:
-    try:
-        lines = ws.text(ws.resolve(e.file)).splitlines()
-    except (ToolError, OSError) as exc:
-        return str(exc)
-    if not 1 <= e.line <= len(lines):
-        return f"the file has {len(lines)} lines"
-    quote = _norm(re.sub(r"^\d+\t", "", e.quote))  # models sometimes copy Read's line number
-    if len(quote) < MIN_QUOTE:
-        return "the quote is too short to check"
-    near = lines[max(0, e.line - 1 - TOLERANCE):e.line + len(e.quote.splitlines()) - 1 + TOLERANCE]
-    return None if quote in _norm(" ".join(near)) else "the quote is not at that line"
+    return Verifier(ws).check(e)

@@ -9,12 +9,16 @@ Outcome = Literal["done", "limit_tool_calls", "limit_time", "limit_context", "tr
 
 
 class Evidence(BaseModel):
+    """A reference as the model wrote it: a line, not text. Any quote it adds is ignored; Lemma copies the text."""
+
     file: str
     line: int
-    quote: str
 
 
 class CheckedEvidence(Evidence):
+    """A reference after checking. `quote` is the text the model was shown at that line, copied by Lemma."""
+
+    quote: str
     valid: bool
     problem: str | None = None
 
@@ -56,7 +60,8 @@ class Report(BaseModel):
     unanswered: list[int] = Field([], description="Question numbers, from 1, that got no answer.")
     references_valid: bool = Field(
         False,
-        description="True when every question was answered or reported as insufficient, and every line cited exists as quoted. "
+        description="True when every question was answered or reported as insufficient, and every line cited was shown to the "
+        "model in full and is unchanged; each quote is copied from what it was shown. "
         "It does not show that the lines support the answer, or that nothing was missed.",
     )
     warnings: list[str] = []
