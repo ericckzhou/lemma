@@ -1,9 +1,12 @@
 import json
+from functools import partial
 
+import anyio
 import pytest
 from conftest import FakeModel, answer, finding
 
 from lemma.config import Limits
+from lemma.deadline import Deadline
 from lemma.inference import Completion, ContextOverflow, InferenceError, InferenceTimeout, Message, Unavailable
 from lemma.loop import investigate
 from lemma.runlog import RunLog
@@ -11,9 +14,13 @@ from lemma.runlog import RunLog
 READ = [("Read", {"path": "src/app.py"})]
 
 
-def run(ws, *replies, questions=("What is the timeout?",), log=lambda e: None, cancelled=lambda: False, **limits):
+def run(ws, *replies, questions=("What is the timeout?",), log=lambda e: None, cancelled=False, **limits):
     model = FakeModel(*replies)
-    return investigate(list(questions), ws, model, Limits(**limits), log, cancelled), model
+    limits = Limits(**limits)
+    deadline = Deadline(limits.max_seconds)
+    if cancelled:
+        deadline.cancel()
+    return anyio.run(partial(investigate, list(questions), ws, model, limits, log, deadline=deadline)), model
 
 
 def test_reads_then_answers(ws):
@@ -80,11 +87,13 @@ def test_question_limit(ws, count):
 
 
 def test_bad_tool_calls_come_back_as_errors(ws):
-    bad = [("Bash", {"command": "dir"}), ("Read", "not json"), ("Read", "[1]"), ("Read", {"file": "x"}), ("Read", {"path": "../../outside.txt"}),
+    bad = [("Bash", {"command": "dir"}), ("close", {}), (["Read"], {}),
+           ("Read", "not json"), ("Read", "[1]"), ("Read", {"file": "x"}), ("Read", {"path": "../../outside.txt"}),
            ("Grep", {"pattern": "45", "path": None, "glob": None})]
     r, model = run(ws, bad, answer(finding()))
-    out = [m.content for m in model.seen[1] if m.role == "tool"]
-    assert all(o.startswith("Error") for o in out[:5]) and out[5].startswith("src/app.py:3")
+    *errors, match = [m.content for m in model.seen[1] if m.role == "tool"]
+    assert len(errors) == len(bad) - 1 and all(o.startswith("Error") for o in errors)
+    assert match.startswith("src/app.py:3")
     assert r.stats.refused_calls == 1 and r.outcome == "done"
 
 
@@ -100,11 +109,14 @@ def test_endless_calls_end(ws):
 
 def test_time_limit_and_cancel(ws):
     assert run(ws, READ, max_seconds=1e-9)[0].outcome == "limit_time"
-    assert run(ws, READ, cancelled=lambda: True)[0].outcome == "cancelled"
+    assert run(ws, READ, cancelled=True)[0].outcome == "cancelled"
 
 
 def test_context_budget_stops_before_the_next_request(ws):
-    r, _ = run(ws, READ, answer(finding()), context_budget=105)
+    events = []
+    run(ws, READ, answer(finding()), log=events.append)
+    first_prompt = next(event["prompt_tokens"] for event in events if event["event"] == "inference")
+    r, _ = run(ws, READ, answer(finding()), context_budget=first_prompt + 32)
     assert r.outcome == "limit_context" and r.stats.requests == 1
 
 
@@ -131,9 +143,29 @@ def test_run_log(ws, tmp_path):
     (path,) = (tmp_path / "logs").iterdir()
     events = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
     assert [e["event"] for e in events] == ["start", "inference", "tool", "inference", "end"]
-    assert events[-1]["run_id"] == r.run_id and events[0]["limits"]["max_questions"] == 1
+    assert events[-1]["run_id"] == r.run_id and events[0]["max_questions"] == 1
 
 
 def test_unwritable_log_does_not_lose_the_answer(ws, tmp_path):
     (tmp_path / "file").write_text("")
     assert run(ws, answer(finding()), log=RunLog(tmp_path / "file"))[0].outcome == "done"
+
+
+def test_search_omissions_survive_into_report_without_invalidating_citations(ws):
+    r, _ = run(ws, [("Grep", {"pattern": "TIMEOUT"})], answer(finding()))
+    assert r.references_valid
+    assert any(w.startswith("Grep: INCOMPLETE:") for w in r.warnings)
+
+
+def test_evidence_verification_reads_once_across_findings(ws, monkeypatch):
+    original = ws.read_digest
+    reads = []
+
+    def read_digest(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(ws, "read_digest", read_digest)
+    r, _ = run(ws, READ, answer(finding(1), finding(2, file="./src/app.py", line=7)),
+               questions=("first", "second"), max_questions=2)
+    assert r.references_valid and reads == ["src/app.py"]

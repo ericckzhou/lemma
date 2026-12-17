@@ -1,26 +1,44 @@
-"""Turns the model's line references into checked evidence. A line counts only if it was shown to the model in full
-during this run and the file has not changed since; Lemma then copies its text, so a quote can't be mistyped. It can't
-tell whether the lines support the answer."""
+"""Verify observed quotes against one fresh authorized byte digest per cited file."""
 
 from .schemas import CheckedEvidence, Evidence
 from .workspace import ToolError, Workspace
 
 
+class Verifier:
+    def __init__(self, ws: Workspace) -> None:
+        self.ws = ws
+        self.folded = {name.lower() for name in ws.seen}
+        self.names: dict[str, str] = {}
+        self.files: dict[str, tuple[str | None, str | None]] = {}
+
+    def check(self, e: Evidence) -> CheckedEvidence:
+        quote, problem = self._check(e)
+        return CheckedEvidence(file=e.file, line=e.line, quote=quote, valid=problem is None, problem=problem)
+
+    def _check(self, e: Evidence) -> tuple[str, str | None]:
+        try:
+            if e.file not in self.names:
+                self.names[e.file] = self.ws.observed_name(e.file, self.folded)
+            name = self.names[e.file]
+        except (ToolError, OSError) as exc:
+            return "", str(exc)
+        shown = self.ws.seen.get(name, {}).get(e.line)
+        if shown is None:
+            return "", f"line {e.line} was not shown to the model in full"
+        if name not in self.files:
+            try:
+                current_name, digest = self.ws.read_digest(name)
+                self.files[name] = (digest, None) if current_name == name else (None, "the cited file changed identity")
+            except (ToolError, OSError) as exc:
+                self.files[name] = (None, str(exc))
+        now, problem = self.files[name]
+        if problem is not None:
+            return "", problem
+        quote, digest = shown
+        if digest != now:
+            return "", "the file changed after the model read it"
+        return quote, None
+
+
 def check(e: Evidence, ws: Workspace) -> CheckedEvidence:
-    quote, problem = _check(e, ws)
-    return CheckedEvidence(file=e.file, line=e.line, quote=quote, valid=problem is None, problem=problem)
-
-
-def _check(e: Evidence, ws: Workspace) -> tuple[str, str | None]:
-    try:
-        p = ws.resolve(e.file)
-        now = ws.digest(ws.text(p))
-    except (ToolError, OSError) as exc:
-        return "", str(exc)
-    shown = ws.seen.get(ws.name(p), {}).get(e.line)
-    if shown is None:  # never read it now to rescue the reference: the model didn't see it
-        return "", f"line {e.line} was not shown to the model in full"
-    text, digest = shown
-    if digest != now:
-        return "", "the file changed after the model read it"
-    return text, None
+    return Verifier(ws).check(e)

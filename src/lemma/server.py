@@ -3,7 +3,9 @@
 import argparse
 import os
 import sys
-import threading
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -12,31 +14,144 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from . import config, inference, loop
+from .deadline import Deadline, Stopped
 from .runlog import RunLog
 from .schemas import Report
 from .workspace import Workspace
 
 
+@dataclass(eq=False)
+class _Job:
+    deadline: Deadline
+    report: Report
+    done: anyio.Event = field(default_factory=anyio.Event)
+    scope: anyio.CancelScope | None = None
+    result: Report | None = None
+    error: Exception | None = None
+
+    def cancel(self) -> None:
+        self.deadline.cancel()
+        if self.scope is not None:
+            self.scope.cancel()
+
+
+class _Runtime:
+    def __init__(self, settings: config.Settings, model: inference.Inference, tasks: anyio.abc.TaskGroup) -> None:
+        self.settings, self.model, self.tasks = settings, model, tasks
+        self.admission = anyio.Lock()
+        self.pending: set[_Job] = set()
+
+    async def investigate(self, root: str, questions: list[str], deadline: Deadline) -> Report:
+        job = _Job(deadline, loop.new_report(self.model.model))
+        self.pending.add(job)
+        self.tasks.start_soon(self._run, job, root, questions)
+        try:
+            with anyio.move_on_after(max(0.0, deadline.remaining())):
+                await job.done.wait()
+        finally:
+            if not job.done.is_set():
+                job.cancel()
+        if deadline.remaining() <= 0:
+            return loop.stopped_report(job.report, len(questions), deadline, Stopped("limit_time"))
+        if job.error is not None:
+            raise job.error
+        if job.result is not None:
+            return job.result
+        return loop.stopped_report(job.report, len(questions), deadline, Stopped("cancelled"))
+
+    async def _run(self, job: _Job, root: str, questions: list[str]) -> None:
+        log = RunLog(self.settings.log_dir)
+        admitted = None
+        entered_loop = False
+        try:
+            with anyio.CancelScope() as job.scope:
+                job.deadline.check()
+                # The worker owns admission and resource cleanup, independently of the request task.
+                async with self.admission:
+                    admitted = time.monotonic()
+                    job.deadline.check()
+                    ws = await anyio.to_thread.run_sync(partial(Workspace, root, self.settings,
+                                                                 check=job.deadline.check))
+                    try:
+                        job.deadline.check()
+                        entered_loop = True
+                        result = await loop.investigate(questions, ws, self.model, self.settings.limits,
+                                                        log, deadline=job.deadline,
+                                                        report=job.report, admitted=admitted)
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            await anyio.to_thread.run_sync(ws.close)
+                    job.deadline.check()
+                    job.result = result
+        except Stopped as stop:
+            job.result = loop.stopped_report(job.report, len(questions), job.deadline, stop)
+        except Exception as error:
+            job.error = error
+        finally:
+            try:
+                if not entered_loop:
+                    ended = time.monotonic()
+                    outcome = (job.result.outcome if job.result is not None else "inference_error" if job.error
+                               else "limit_time" if job.deadline.remaining() <= 0 else "cancelled")
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(log, {
+                            "event": "end", "run_id": job.report.run_id, "outcome": outcome,
+                            "queue_seconds": (admitted if admitted is not None else ended) - job.deadline.started,
+                            "active_seconds": ended - admitted if admitted is not None else 0,
+                            "effort": self.model.reasoning_effort or "omitted", "effort_source": self.model.effort_source,
+                        })
+            finally:
+                self.pending.discard(job)
+                job.done.set()
+
+
 def build(settings: config.Settings, llm: inference.Inference | None = None) -> FastMCP:
-    model = llm or inference.make(settings.inference)
+    @asynccontextmanager
+    async def lifespan(app: FastMCP):
+        owned = inference.make(settings.inference) if llm is None else None
+        model = llm if llm is not None else owned
+        assert model is not None
+        try:
+            async with anyio.create_task_group() as tasks:
+                runtime = _Runtime(settings, model, tasks)
+                try:
+                    yield runtime
+                finally:
+                    for job in runtime.pending:
+                        job.cancel()
+                    tasks.cancel_scope.cancel()
+        finally:
+            if owned is not None:
+                with anyio.CancelScope(shield=True):
+                    await owned.aclose()
+
     most = settings.limits.max_questions
     mcp = FastMCP("lemma", instructions="Delegates small read-only questions about a local repository to a local model. "
-                  "Check the cited lines before relying on an answer, above all one that says something does not exist.")
-    one_at_a_time = anyio.Lock()  # a local server usually has one slot
+                  "Check the cited lines before relying on an answer, above all one that says something does not exist.",
+                  lifespan=lifespan)
 
     async def investigate(root: str, questions: list[str]) -> Report:
-        ws, cancel = Workspace(root, settings), threading.Event()
-        work = partial(loop.investigate, questions, ws, model, settings.limits, RunLog(settings.log_dir), cancel.is_set)
-        async with one_at_a_time:
-            try:
-                return await anyio.to_thread.run_sync(work, abandon_on_cancel=True)
-            finally:
-                cancel.set()  # if the caller gave up, the thread stops at its next step
+        deadline = Deadline(settings.limits.max_seconds)
+        if not 1 <= len(questions) <= most:
+            raise ValueError(f"send between 1 and {most} question(s) per task")
+        runtime = mcp.get_context().request_context.lifespan_context
+        return await runtime.investigate(root, questions, deadline)
 
     mcp.add_tool(investigate, annotations=ToolAnnotations(title="Investigate a repository", readOnlyHint=True, openWorldHint=False),
-                 description="Ask a local model to answer questions about a repository by reading it. root: absolute path of the "
-                 "repository, inside a folder the owner approved. questions: specific, independently checkable; "
+                 description= 
+                 "Delegate bounded, read-only repository investigations "
+                 "to a local model that returns structured findings "
+                 "with verified source citations. "
+                 "Use for unfamiliar code, cross-file relationships, "
+                 "callers, existing implementations, related tests, "
+                 "and validation workflows before performing broad "
+                 "repository searches yourself. "
+                 "Prefer direct tools for simple known-file reads, "
+                 "edits, and command execution. "
+                 "root: absolute repository path inside an approved folder. "
+                 "questions: specific, independently checkable; "
                  f"at most {most} per call.")
+
     return mcp
 
 
@@ -46,8 +161,8 @@ def main() -> None:
     path = p.parse_args().config
     try:
         settings = config.load(path)
-    except (OSError, ValueError) as exc:
-        sys.exit(f"lemma-mcp: can't use {path}: {exc}")
+    except (OSError, ValueError):
+        sys.exit("lemma-mcp: configuration is unreadable or invalid")
     build(settings).run()
 
 

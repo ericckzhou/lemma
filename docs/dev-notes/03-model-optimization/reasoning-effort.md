@@ -23,3 +23,9 @@ repeated production trials on realistic delegated requests. Low passed all 12 fr
 median-latency ratio 0.80 (lower in 7/8 same-launch pairs). Production moved to low on 2026-12-14 with owner approval;
 high remains an explicit configuration option. The one request where low ran slower (R3) kept its facts at both efforts
 (stage-2 reps 3/3). Write-up: evaluation repository, dev-notes/03-model-optimization/e7-reasoning-effort.md.
+
+Audit follow-up: **accepted with deviations**. Independent recomputation confirmed all 12 thresholds and verified
+20/22 low versus 21/22 paired high in Stage 1, and 36/40 versus 39/40 across both stages. The saved response-token
+check had passed without measurements; tokenizer-only reconstruction independently passed the threshold. Unaccounted
+traffic in a Stage-2 window violated exclusive use, so that interval is not clean performance evidence. The Stage-1
+efficiency gates were unaffected. Low remains the default for this workload; this is not held-out validation.

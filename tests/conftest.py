@@ -5,7 +5,7 @@ import json
 import pytest
 
 from lemma.config import Settings
-from lemma.inference import Completion, Message, ToolCall
+from lemma.inference import Completion, Message, Prompt, ToolCall, chat_body
 from lemma.workspace import Workspace
 
 
@@ -29,19 +29,27 @@ def settings(repo, tmp_path):
 
 @pytest.fixture
 def ws(repo, settings):
-    return Workspace(repo, settings)
+    with Workspace(repo, settings) as workspace:
+        yield workspace
 
 
 class FakeModel:
     """Gives scripted replies: text, a list of (tool, arguments), a Completion, or an exception to raise."""
 
     model = "fake"
+    context_window = None
+    reasoning_effort = None
+    effort_source = "omitted"
 
     def __init__(self, *replies):
         self.replies, self.seen = list(replies), []
 
-    def complete(self, messages, tools, max_tokens, timeout):
-        self.seen.append(list(messages))
+    def prepare(self, messages, tools):
+        self.prepared_messages = list(messages)
+        return Prompt.estimate(chat_body(self.model, messages, tools))
+
+    async def complete(self, prompt, max_tokens, deadline):
+        self.seen.append(self.prepared_messages)
         r = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         if isinstance(r, Exception):
             raise r

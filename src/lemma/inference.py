@@ -1,11 +1,15 @@
-"""Model-agnostic inference. The loop knows only `Inference`; each adapter speaks one kind of server."""
+"""Model-agnostic inference through an OpenAI-compatible transport."""
 
+import json
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Protocol
 
+import anyio
 import httpx
 
 from .config import InferenceSettings
+from .deadline import Deadline
 
 
 @dataclass
@@ -35,8 +39,41 @@ class Tool:
 class Completion:
     message: Message
     truncated: bool = False
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class Prompt:
+    body: dict
+    tokens: int
+    verified_bound: bool = False
+
+    @classmethod
+    def estimate(cls, body: dict) -> "Prompt":
+        # Count the UTF-8 wire representation with per-entry and fixed template headroom.
+        # This deliberately overestimates typical text. Provider templates can add unseen tokens.
+        payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        framing = 256 + 16 * (len(body["messages"]) + len(body["tools"]))
+        return cls(body, len(payload) + framing)
+
+
+def chat_body(model: str, messages: list[Message], tools: list[Tool]) -> dict:
+    return {"model": model, "messages": [_wire(m) for m in messages],
+            "tools": [{"type": "function", "function": vars(t)} for t in tools]}
+
+
+def _wire(m: Message) -> dict:
+    if m.raw is not None:
+        return m.raw
+    return {"role": m.role, "content": m.content, **({"tool_call_id": m.tool_call_id} if m.tool_call_id else {})}
+
+
+def _usage_count(usage: object, key: str, ceiling: int = (1 << 53) - 1) -> int | None:
+    value = usage.get(key) if isinstance(usage, dict) else None
+    return value if type(value) is int and 0 <= value <= ceiling else None
 
 
 class InferenceError(Exception):
@@ -44,7 +81,7 @@ class InferenceError(Exception):
 
 
 class Unavailable(InferenceError):
-    """No connection, or the server itself failed."""
+    """The connection failed before dispatch."""
 
     retryable = True
 
@@ -59,59 +96,91 @@ class ContextOverflow(InferenceError):
 
 class Inference(Protocol):
     model: str
+    context_window: int | None
+    reasoning_effort: str | None
+    effort_source: str
 
-    def complete(self, messages: list[Message], tools: list[Tool], max_tokens: int, timeout: float) -> Completion: ...
+    def prepare(self, messages: list[Message], tools: list[Tool]) -> Prompt: ...
+
+    async def complete(self, prompt: Prompt, max_tokens: int, deadline: Deadline) -> Completion: ...
+
+
+_OVERFLOW_MARKERS = {
+    "openai": ("context_length_exceeded", "context length", "context window"),
+    "strata": ("prompt is too long", "exceeds the context window", "context_length_exceeded"),
+}
 
 
 class OpenAICompatible:
     """Any server with /v1/chat/completions."""
 
-    overflow: tuple[str, ...] = ("context_length_exceeded", "context length", "context window")
-
-    def __init__(self, settings: InferenceSettings, transport: httpx.BaseTransport | None = None) -> None:
-        self.model, self.extra = settings.model, settings.extra_body
+    def __init__(self, settings: InferenceSettings, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.model, self.context_window = settings.model, settings.context_window
+        self.reasoning_effort, self.effort_source = settings.effort()
+        self._overflow_markers = _OVERFLOW_MARKERS[settings.adapter]
+        self.extra = {k: v for k, v in settings.extra_body.items() if k != "reasoning_effort"}
+        if self.reasoning_effort is not None:
+            self.extra["reasoning_effort"] = self.reasoning_effort
         # trust_env=False: no proxy from the environment sees the code, and no .netrc sign-in is sent.
-        self._http = httpx.Client(base_url=settings.base_url, trust_env=False, transport=transport)
+        self._http = httpx.AsyncClient(base_url=settings.base_url, trust_env=False, transport=transport)
 
-    def complete(self, messages: list[Message], tools: list[Tool], max_tokens: int, timeout: float) -> Completion:
-        body = {**self.extra, "model": self.model, "messages": [self._wire(m) for m in messages], "max_tokens": max_tokens,
-                "tools": [{"type": "function", "function": vars(t)} for t in tools]}
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    def prepare(self, messages: list[Message], tools: list[Tool]) -> Prompt:
+        extra = {k: v for k, v in self.extra.items() if k != "max_tokens"}
         try:
-            r = self._http.post("/v1/chat/completions", json=body, timeout=timeout)
+            return Prompt.estimate({**extra, **chat_body(self.model, messages, tools)})
+        except (TypeError, ValueError) as exc:
+            raise InferenceError("the model request could not be serialized") from exc
+
+    async def complete(self, prompt: Prompt, max_tokens: int, deadline: Deadline) -> Completion:
+        body = {**prompt.body, "max_tokens": max_tokens}
+        try:
+            request = await anyio.to_thread.run_sync(partial(self._http.build_request, "POST", "/v1/chat/completions",
+                                                              json=body, timeout=deadline.check()))
+            deadline.check()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            r = await self._http.send(request, stream=True)
+            try:
+                await r.aread()
+            finally:
+                # Release the transport even when cancellation interrupts response-body IO.
+                with anyio.CancelScope(shield=True):
+                    await r.aclose()
         except httpx.TimeoutException as exc:
             raise InferenceTimeout("the model did not answer in time") from exc
+        except httpx.ConnectError as exc:
+            raise Unavailable("could not reach the model server") from exc
         except httpx.HTTPError as exc:
-            raise Unavailable(f"could not reach the model server: {exc}") from exc
+            # A request may already be occupying a backend slot. Avoid dispatching a retry.
+            raise InferenceError("the model request failed after possible dispatch") from exc
+        return await anyio.to_thread.run_sync(self._decode, r)
+
+    def _decode(self, r: httpx.Response) -> Completion:
         if r.status_code != 200:
-            detail = r.text[:500]
-            if r.status_code in (400, 413) and any(s in detail.lower() for s in self.overflow):
-                raise ContextOverflow(detail)
-            raise (Unavailable if r.status_code >= 500 else InferenceError)(f"the model server returned {r.status_code}: {detail}")
+            if r.status_code in (400, 413):
+                detail = r.text[:500].lower()
+                if any(marker in detail for marker in self._overflow_markers):
+                    raise ContextOverflow("the model server rejected the context size")
+            raise InferenceError(f"the model server returned HTTP {r.status_code}")
         try:
             d = r.json()
-            choice, usage = d["choices"][0], d.get("usage") or {}
+            choice, usage = d["choices"][0], d.get("usage")
             raw = choice["message"]
             calls = [ToolCall(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in raw.get("tool_calls") or []]
+            prompt_tokens = _usage_count(usage, "prompt_tokens")
+            completion_tokens = _usage_count(usage, "completion_tokens")
+            details = usage if isinstance(usage, dict) else {}
+            cached = (_usage_count(details.get("prompt_tokens_details"), "cached_tokens", prompt_tokens)
+                      if prompt_tokens is not None else None)
+            reasoning = (_usage_count(details.get("completion_tokens_details"), "reasoning_tokens", completion_tokens)
+                         if completion_tokens is not None else None)
             return Completion(Message("assistant", raw.get("content") or "", calls, raw=raw), choice.get("finish_reason") == "length",
-                              usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0)
+                              prompt_tokens, completion_tokens, cached, reasoning)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-            raise InferenceError(f"the model server sent a reply Lemma can't read: {exc!r}") from exc
-
-    @staticmethod
-    def _wire(m: Message) -> dict:
-        if m.raw is not None:
-            return m.raw
-        return {"role": m.role, "content": m.content, **({"tool_call_id": m.tool_call_id} if m.tool_call_id else {})}
+            raise InferenceError("the model server sent a reply Lemma cannot read") from exc
 
 
-class Strata(OpenAICompatible):
-    """Strata speaks the same protocol; only its wording for a full context differs."""
-
-    overflow = ("prompt is too long", "exceeds the context window", "context_length_exceeded")
-
-
-ADAPTERS: dict[str, type[OpenAICompatible]] = {"openai": OpenAICompatible, "strata": Strata}
-
-
-def make(settings: InferenceSettings) -> Inference:
-    return ADAPTERS[settings.adapter](settings)
+def make(settings: InferenceSettings) -> OpenAICompatible:
+    return OpenAICompatible(settings)

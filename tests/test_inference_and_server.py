@@ -9,14 +9,23 @@ from mcp.shared.memory import create_connected_server_and_client_session as conn
 
 from lemma import config, server
 from lemma.config import InferenceSettings
-from lemma.inference import ContextOverflow, InferenceError, InferenceTimeout, Message, Strata, Tool, Unavailable
+from lemma.deadline import Deadline
+from lemma.inference import ContextOverflow, InferenceError, InferenceTimeout, Message, OpenAICompatible, Tool, Unavailable
 
-S = InferenceSettings(model="m", extra_body={"reasoning_effort": "high", "model": "cannot override"})
+S = InferenceSettings(model="qwen4-test", extra_body={"reasoning_effort": "high", "model": "cannot override"})
 MESSAGES = [Message("system", "s"), Message("assistant", raw={"role": "assistant", "content": None, "reasoning": "kept"}), Message("tool", "out", tool_call_id="c1")]
 
 
-def ask(handler):
-    return Strata(S, httpx.MockTransport(handler)).complete(MESSAGES, [Tool("Read", "d", {"type": "object"})], 50, 5)
+def ask(handler, settings=S):
+    async def go():
+        adapter = OpenAICompatible(settings, httpx.MockTransport(handler))
+        try:
+            prompt = adapter.prepare(MESSAGES, [Tool("Read", "d", {"type": "object"})])
+            return await adapter.complete(prompt, 50, Deadline(5))
+        finally:
+            await adapter.aclose()
+
+    return anyio.run(go)
 
 
 def reply(status=200, **body):
@@ -33,7 +42,7 @@ def test_request_and_reply():
                                          "usage": {"prompt_tokens": 7, "completion_tokens": 3}})
 
     r = ask(handler)
-    assert (sent["path"], sent["model"], sent["max_tokens"], sent["reasoning_effort"], sent["auth"]) == ("/v1/chat/completions", "m", 50, "high", None)
+    assert (sent["path"], sent["model"], sent["max_tokens"], sent["reasoning_effort"], sent["auth"]) == ("/v1/chat/completions", "qwen4-test", 50, "high", None)
     assert sent["messages"] == [{"role": "system", "content": "s"}, MESSAGES[1].raw, {"role": "tool", "content": "out", "tool_call_id": "c1"}]
     assert sent["tools"] == [{"type": "function", "function": {"name": "Read", "description": "d", "parameters": {"type": "object"}}}]
     assert (r.message.content, r.message.tool_calls[0].name, r.input_tokens, r.output_tokens, r.truncated) == ("", "Read", 7, 3, False)
@@ -46,7 +55,7 @@ def test_truncated_reply():
 @pytest.mark.parametrize("handler,error,retryable", [
     (reply(400, error="prompt is too long: 140000 tokens > 130000 maximum"), ContextOverflow, False),
     (reply(400, error="unknown model"), InferenceError, False),
-    (reply(503, error="starting"), Unavailable, True),
+    (reply(503, error="starting"), InferenceError, False),
     (reply(200, nothing=1), InferenceError, False),
     (reply(200, choices=[{"message": None}]), InferenceError, False),
     (lambda request: httpx.Response(200, text="<html>"), InferenceError, False)])
@@ -56,7 +65,21 @@ def test_server_errors(handler, error, retryable):
     assert e.type is error and e.value.retryable == retryable
 
 
-@pytest.mark.parametrize("raised,error", [(httpx.ConnectError("no"), Unavailable), (httpx.ReadTimeout("slow"), InferenceTimeout)])
+@pytest.mark.parametrize("adapter,detail,error", [
+    ("openai", "maximum context length exceeded", ContextOverflow),
+    ("openai", "prompt is too long", InferenceError),
+    ("strata", "prompt is too long", ContextOverflow),
+    ("strata", "maximum context length exceeded", InferenceError),
+])
+def test_overflow_policy_uses_configured_adapter(adapter, detail, error):
+    settings = InferenceSettings(model="qwen4-test", adapter=adapter)
+    with pytest.raises(error) as exc:
+        ask(reply(413, error=detail), settings)
+    assert type(exc.value) is error
+
+
+@pytest.mark.parametrize("raised,error", [(httpx.ConnectError("no"), Unavailable), (httpx.ReadTimeout("slow"), InferenceTimeout),
+                                          (httpx.ReadError("interrupted after dispatch"), InferenceError)])
 def test_connection_errors(raised, error):
     def handler(request):
         raise raised

@@ -28,12 +28,14 @@ trials run at the same time and under the repetition policy from phase 1. Adopt 
 Try further optimizations only for a measured problem. The phase ends by freezing the strongest validated
 configuration.
 
-Result (E7, 2026-12-13/14): low reasoning effort was evaluated against concurrent production trials under the phase-1
-repetition policy and passed all 12 frozen adoption criteria — stage-1 facts 20/22 vs 18-19 for the production
-replicates, 83% vs the 64% floor on the difficult request, no correctness, evidence, malformed-answer or limit
-regressions, output ratio 0.76, median-latency ratio 0.80 (lower in 7/8 same-launch pairs). The phase-1 thin-search
-risk did not appear as lost facts. Production moved to low on 2026-12-14 with owner approval; high remains an explicit
-configuration option. Frozen artifacts and grading: evaluation repository, grades/e7_report.txt.
+Result (E7, 2026-12-13/14): low reasoning effort was evaluated against paired production trials under the phase-1
+repetition policy. The independent audit reproduced all 12 frozen thresholds. Stage-1 facts were 20/22 for low and 21/22 for the
+paired high control (historical floor 18/22); combined scores were 36/40 and 39/40. The difficult-request score was
+83% versus a 64% floor. Output ratio was 0.76 and median-latency ratio 0.80 (lower in 7/8 same-launch pairs).
+**Accepted with deviations:** the saved response-token guard passed on missing data (tokenizer-only reconstruction
+passed), and unrelated traffic affected a Stage-2 window, not the Stage-1 efficiency comparisons. Production moved
+to low on 2026-12-14 with owner approval; high remains an explicit configuration option. See the evaluation
+workspace for the frozen report and post-freeze checks.
 
 ## 4. External harness comparisons
 Compare frozen Lemma with Claude Code, Pi, Qwen Code, OpenCode Explore and, where relevant, the experimental loop that
