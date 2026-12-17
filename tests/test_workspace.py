@@ -81,6 +81,8 @@ def test_searches_leave_out_secrets_and_dependencies(ws):
 
 def test_read_numbers_lines_and_says_when_partial(ws):
     assert ws.read("src/app.py").splitlines()[2] == "3\tTIMEOUT = 45"
+    assert ws.read("src/app.py").splitlines()[-2:] == ["7\t    return TIMEOUT", "(The file has 7 lines.)"]
+    assert ws.read("README.md", offset=1, limit=1) == "1\t# Demo\n(Lines 1 to 1 of 3 requested.)"
     assert "of 7 requested" in ws.read("src/app.py", offset=3, limit=2)
     assert ws.read("src\\app.py", offset="99") == "(no lines here; the file has 7)"
 
