@@ -9,6 +9,8 @@ mostly single-trial, on a development set. Treat the results as directions, not 
 ## 01 Baseline
 - [run-to-run-variability.md](01-baseline/run-to-run-variability.md): how much production Lemma varies between runs
   of identical code, and the repetition policy that follows.
+- [prompt-cache-order-bias.md](01-baseline/prompt-cache-order-bias.md): Strata's prefix KV reuse leaks no content
+  between trials but biases multi-arm latency by run order; the cold-equivalent adjustment and a balanced order design.
 
 ## 02 Tool trust
 - [model-tool-use.md](02-tool-trust/model-tool-use.md): how Qwen4-35B-A3B uses Read, Grep and Glob, and its evidence
