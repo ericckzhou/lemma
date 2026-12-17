@@ -367,7 +367,7 @@ class Workspace:
         except ToolError as exc:
             coverage.failed += 1
             self._record_search("Grep", coverage)
-            raise ToolError(coverage.summary()) from exc
+            raise ToolError(f"{exc} ({coverage.summary()})") from exc  # the same reason Read gives, never a path
 
         found: list[str] = []
         hits: list[tuple[str, str, int, str]] = []

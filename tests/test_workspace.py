@@ -97,6 +97,21 @@ def test_grep(ws):
         ws.grep("x", path="nowhere")
 
 
+@pytest.mark.parametrize("path", ["nowhere", "src/nowhere"])
+def test_grep_on_a_missing_path_gives_reads_reason(ws, repo, path):
+    with pytest.raises(ToolError) as read_error:
+        ws.read(path)
+    with pytest.raises(ToolError) as grep_error:
+        ws.grep("x", path=path)
+    message = str(grep_error.value)
+    assert message == f"{read_error.value} (INCOMPLETE: 1 access or traversal failures.)"
+    assert str(repo) not in message and repo.name not in message
+    assert ws.search_warnings() == ["Grep: INCOMPLETE: 1 access or traversal failures."]
+    for refused in (".env", "../outside.txt"):
+        with pytest.raises(Refused):
+            ws.grep("SECRET", path=refused)
+
+
 def test_cut_results_say_so(ws, repo):
     (repo / "big.txt").write_text("word\n" * 5000)
     assert "INCOMPLETE" in ws.read("big.txt", limit=5000)
