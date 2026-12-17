@@ -17,7 +17,7 @@ Tests need no model server: `uv run pytest`
 - **Read-only.** The model gets Read, Grep and Glob. Nothing can write, run commands or reach the network.
 - **Only approved folders.** Lemma opens files relative to an authorized directory handle. It refuses symlinks, Windows reparse points, files with multiple hard links, and names matching built-in secret patterns. The `denied` setting adds patterns.
 - **Local by default.** It refuses a model server on another computer unless you set `allow_remote`.
-- **Bounded.** Time, tool calls, tokens and questions per task are all capped, and it says which cap it hit.
+- **Bounded.** Time, tool calls, tokens and questions per task are all capped, and it says which cap it hit. At the tool-call cap, further calls are not run and the model gets one last request, under the same time and token limits, to answer from what it has read; those answers are verified as usual and the outcome stays `limit_tool_calls`.
 - **Checked citations.** Lemma verifies that each quote was shown in full and that its file's bytes match the observed version at verification time. It reads each cited file once during verification and copies the quote from the observation.
 
 ## What it does not guarantee

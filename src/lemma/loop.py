@@ -43,6 +43,8 @@ Reply with one JSON object and nothing else (no code fence), with one entry per 
 Use "insufficient" when nothing in the repository can settle the question. Give all the evidence needed to support each answer.
 Use "insufficient" if search omissions prevent an exhaustive claim.
 Evidence is a line the tools showed you, by its line number; its text is copied for you, so don't quote it."""
+NOT_RUN = "Error: not run: the tool-call limit is reached."
+FINAL = "The tool-call limit is reached. Reply now with the JSON object only, using what the tools have shown you."
 
 
 def new_report(model: str) -> Report:
@@ -64,11 +66,15 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
     if not 1 <= len(questions) <= limits.max_questions:
         raise ValueError(f"send between 1 and {limits.max_questions} question(s) per task")
     run = _Run(ws, llm, limits, report, log, deadline)
+    judged = False
     try:
         deadline.check()
         await run.record({"event": "start", "question_count": len(questions), "max_questions": limits.max_questions,
                           "effort": llm.reasoning_effort or "omitted", "effort_source": llm.effort_source})
         reply = await run.converse(questions)
+        if run.capped:
+            report.outcome = "limit_tool_calls"
+            report.warnings.append("The tool-call limit was reached; the answers use only what the tools showed before it.")
         verify_started = time.monotonic()
         files_before, bytes_before = ws.files_read, ws.bytes_read
         try:
@@ -77,8 +83,11 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
             run.verification_seconds = time.monotonic() - verify_started
             run.verification_files = ws.files_read - files_before
             run.verification_bytes = ws.bytes_read - bytes_before
+        judged = True
         deadline.check()
     except Stopped as stop:
+        if run.capped and stop.outcome == "invalid_answer":
+            stop = Stopped("limit_tool_calls", f"after the tool-call limit, {stop.error}")
         report = stopped_report(report, len(questions), deadline, stop)
     except anyio.get_cancelled_exc_class():
         outcome = "limit_time" if deadline.remaining() <= 0 else "cancelled"
@@ -89,7 +98,7 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
         report.warnings.append("Token totals include only provider-reported usage. Some attempts did not report complete usage.")
     report.warnings.extend(ws.search_warnings())
     await run.end(report, admitted)
-    if report.outcome == "done":
+    if judged and report.outcome in ("done", "limit_tool_calls"):
         try:
             deadline.check()
         except Stopped as stop:
@@ -106,6 +115,7 @@ class _Run:
         self.input_charged = self.output_charged = self.unknown_usage_attempts = 0
         self.verification_seconds = 0.0
         self.verification_files = self.verification_bytes = 0
+        self.capped, self.not_run = False, 0
 
     def write(self, event: dict) -> None:
         self.log({"run_id": self.run_id, **event})
@@ -124,6 +134,7 @@ class _Run:
                            "files_read": self.ws.files_read, "bytes_read": self.ws.bytes_read,
                            "input_charged": self.input_charged if self.limits.max_total_input_tokens is not None else None,
                            "output_charged": self.output_charged, "unknown_usage_attempts": self.unknown_usage_attempts,
+                           "calls_not_run": self.not_run,
                            "search_omissions": self.ws.search_omissions, "search_caps": self.ws.search_caps})
 
     async def converse(self, questions: list[str]) -> str:
@@ -136,11 +147,20 @@ class _Run:
                 raise Stopped("truncated", "the model's reply was cut off at max_output_tokens or the end of its context")
             if not reply.message.tool_calls:
                 return reply.message.content
+            if self.capped:
+                raise Stopped("limit_tool_calls")
             messages.append(reply.message)
             for call in reply.message.tool_calls:
-                out = await anyio.to_thread.run_sync(self.use, call.name, call.arguments)
+                if self.stats.tool_calls >= self.limits.max_tool_calls:
+                    # Every call gets a reply, and the request after it keeps the same tools, so the prompt prefix holds.
+                    self.capped, self.not_run, out = True, self.not_run + 1, NOT_RUN
+                else:
+                    out = await anyio.to_thread.run_sync(self.use, call.name, call.arguments)
                 self.deadline.check()
                 messages.append(Message("tool", out, tool_call_id=call.id))
+            if self.capped:
+                # One last request, under the same deadline and token limits as every other.
+                messages.append(Message("user", FINAL))
 
     def generation_allowance(self, prompt: Prompt) -> int:
         limits = self.limits

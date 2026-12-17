@@ -8,6 +8,7 @@ from conftest import FakeModel, answer, finding
 from lemma.config import Limits
 from lemma.deadline import Deadline
 from lemma.inference import Completion, ContextOverflow, InferenceError, InferenceTimeout, Message, Unavailable
+from lemma import loop
 from lemma.loop import investigate
 from lemma.runlog import RunLog
 
@@ -104,7 +105,54 @@ def test_tool_call_limit_holds_within_one_turn(ws):
 
 def test_endless_calls_end(ws):
     r, _ = run(ws, READ, max_tool_calls=4)
-    assert r.outcome == "limit_tool_calls" and r.stats.requests == 5
+    assert r.outcome == "limit_tool_calls" and r.stats.requests == 6 and r.stats.tool_calls == 4 and not r.findings
+
+
+class ToolsSeen(FakeModel):
+    def prepare(self, messages, tools):
+        self.tools = [*getattr(self, "tools", []), [t.name for t in tools]]
+        return super().prepare(messages, tools)
+
+
+def test_answer_after_the_tool_call_limit_is_kept_and_says_it_was_capped(ws):
+    model = ToolsSeen(READ * 5, answer(finding()))
+    r = anyio.run(partial(investigate, ["What is the timeout?"], ws, model, Limits(max_tool_calls=3)))
+    assert r.outcome == "limit_tool_calls" and r.stats.tool_calls == 3 and r.stats.requests == 2
+    assert r.findings[0].evidence[0].valid and r.references_valid and r.error is None
+    assert any("tool-call limit was reached" in w for w in r.warnings)
+    final = model.seen[1]
+    calls = [c.id for c in final[2].tool_calls]
+    assert [m.tool_call_id for m in final[3:8]] == calls and [m.content for m in final[6:8]] == [loop.NOT_RUN] * 2
+    assert final[-1].role == "user" and final[-1].content == loop.FINAL
+    assert model.tools[0] == model.tools[1] == ["Read", "Grep", "Glob"]
+
+
+def test_unreadable_final_reply_still_says_which_cap(ws):
+    r, _ = run(ws, READ * 2, "no json here", max_tool_calls=1)
+    assert r.outcome == "limit_tool_calls" and not r.findings and r.error.startswith("after the tool-call limit")
+
+
+def test_final_turn_cites_only_what_was_read(ws):
+    r, _ = run(ws, [("Glob", {"pattern": "**/*.py"}), *READ], answer(finding()), max_tool_calls=1)
+    assert r.outcome == "limit_tool_calls" and not r.findings[0].evidence[0].valid and not r.references_valid
+
+
+def test_final_turn_keeps_the_aggregate_output_limit(ws):
+    r, _ = run(ws, READ * 2, answer(finding()), max_tool_calls=1, max_total_output_tokens=10)
+    assert r.outcome == "truncated" and r.stats.requests == 1 and not r.findings
+
+
+class SlowSecondReply(FakeModel):
+    async def complete(self, prompt, max_tokens, deadline):
+        if self.seen:
+            await anyio.sleep(5)
+        return await super().complete(prompt, max_tokens, deadline)
+
+
+def test_final_turn_keeps_the_original_deadline(ws):
+    model = SlowSecondReply(READ * 2, answer(finding()))
+    r = anyio.run(partial(investigate, ["What is the timeout?"], ws, model, Limits(max_tool_calls=1, max_seconds=0.5)))
+    assert r.outcome == "limit_time" and r.stats.requests == 2 and not r.findings
 
 
 def test_time_limit_and_cancel(ws):

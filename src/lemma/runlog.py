@@ -26,7 +26,7 @@ _NUMBERS = {
     "requests", "retries", "tool_calls", "refused_calls", "search_omissions", "search_caps", "chars",
     "prompt_tokens", "requested_output_tokens", "input_tokens", "output_tokens", "cached_tokens",
     "new_prompt_tokens", "reasoning_tokens", "input_charged", "output_charged", "unknown_usage_attempts",
-    "peak_context",
+    "peak_context", "calls_not_run",
     "files_read", "bytes_read", "verification_files", "verification_bytes",
 }
 
