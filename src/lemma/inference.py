@@ -52,6 +52,7 @@ class Prompt:
     body: dict
     tokens: int
     verified_bound: bool = False
+    estimated_tokens: int | None = None
 
     @classmethod
     def estimate(cls, body: dict) -> "Prompt":
@@ -59,7 +60,14 @@ class Prompt:
         # This deliberately overestimates typical text. Provider templates can add unseen tokens.
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         framing = 256 + 16 * (len(body["messages"]) + len(body["tools"]))
-        return cls(body, len(payload) + framing)
+        estimate = len(payload) + framing
+        return cls(body, estimate, estimated_tokens=estimate)
+
+
+@dataclass(frozen=True)
+class ProviderCapacity:
+    context_window: int | None = None
+    max_output_tokens: int | None = None
 
 
 def chat_body(model: str, messages: list[Message], tools: list[Tool]) -> dict:
@@ -114,6 +122,8 @@ _OVERFLOW_MARKERS = {
 # Allows 128 wire bytes per token across the default 100,000-token
 # context budget, with room for the response envelope.
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_METADATA_BYTES = 64 * 1024
+METADATA_TIMEOUT_SECONDS = 1.0
 MAX_JSON_DEPTH = 32
 MAX_JSON_CONTAINER_ENTRIES = 4096
 MAX_JSON_VALUES = 32768
@@ -166,6 +176,8 @@ class OpenAICompatible:
         self.model, self.context_window = settings.model, settings.context_window
         self.reasoning_effort, self.effort_source = settings.effort()
         self._overflow_markers = _OVERFLOW_MARKERS[settings.adapter]
+        self._discover_model = settings.adapter == "strata" and settings.on_loopback
+        self._count_path = settings.prompt_token_count_path
         self.extra = {k: v for k, v in settings.extra_body.items() if k != "reasoning_effort"}
         if self.reasoning_effort is not None:
             self.extra["reasoning_effort"] = self.reasoning_effort
@@ -181,6 +193,63 @@ class OpenAICompatible:
             return Prompt.estimate({**extra, **chat_body(self.model, messages, tools)})
         except (TypeError, ValueError) as exc:
             raise InferenceError("the model request could not be serialized") from exc
+
+    async def measure(self, prompt: Prompt, deadline: Deadline) -> Prompt:
+        if self._count_path is None or prompt.verified_bound:
+            return prompt
+        # This opt-in contract counts the exact Chat Completions request. Strata's
+        # Anthropic Messages counter uses a different request conversion.
+        payload = await self._metadata("POST", self._count_path, deadline, body=prompt.body)
+        count = _usage_count(payload, "input_tokens")
+        if not count:
+            return prompt
+        return Prompt(prompt.body, count, verified_bound=True, estimated_tokens=prompt.estimated_tokens)
+
+    async def discover_capacity(self, deadline: Deadline) -> ProviderCapacity:
+        if not self._discover_model:
+            return ProviderCapacity()
+        payload = await self._metadata("GET", "/v1/models", deadline)
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            return ProviderCapacity()
+        matched = [model for model in models if isinstance(model, dict) and model.get("id") == self.model]
+        if len(matched) != 1:
+            return ProviderCapacity()
+        model = matched[0]
+        limit = model.get("limit")
+        context = min((n for n in (
+            _usage_count(limit, "context"),
+            _usage_count(model, "context_length"),
+            _usage_count(model, "max_model_len"),
+            _usage_count(model, "max_context_length"),
+        ) if n), default=None)
+        return ProviderCapacity(context, _usage_count(limit, "output") or None)
+
+    async def _metadata(self, method: str, path: str, deadline: Deadline, *, body: dict | None = None) -> object:
+        left = min(deadline.check(), METADATA_TIMEOUT_SECONDS)
+        try:
+            with anyio.fail_after(left):
+                request = await anyio.to_thread.run_sync(partial(
+                    self._http.build_request, method, path, json=body,
+                    headers={"Accept-Encoding": "identity"}, timeout=left,
+                ))
+                deadline.check()
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                response = await self._http.send(request, stream=True, follow_redirects=False)
+                try:
+                    if response.status_code != 200:
+                        if method == "POST" and response.status_code in (404, 405, 501):
+                            self._count_path = None  # the configured backend does not implement the counter
+                        return None
+                    payload = await self._read_response(response, deadline, max_bytes=MAX_METADATA_BYTES)
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
+                content = payload.decode("utf-8")
+                _check_json_structure(content)
+                return json.loads(content)
+        except (TimeoutError, httpx.HTTPError, InferenceError, ValueError, RecursionError):
+            return None
 
     async def complete(self, prompt: Prompt, max_tokens: int, deadline: Deadline) -> Completion:
         body = {**prompt.body, "max_tokens": max_tokens}
@@ -207,27 +276,31 @@ class OpenAICompatible:
         except httpx.HTTPError as exc:
             # A request may already be occupying a backend slot. Avoid dispatching a retry.
             raise InferenceError("the model request failed after possible dispatch") from exc
-        return await anyio.to_thread.run_sync(self._decode, r, payload)
+        reply = await anyio.to_thread.run_sync(self._decode, r, payload)
+        if prompt.verified_bound and reply.input_tokens is not None and reply.input_tokens != prompt.tokens:
+            self._count_path = None  # the counter and generation no longer agree
+        return reply
 
     @staticmethod
-    async def _read_response(r: httpx.Response, deadline: Deadline) -> bytes | bytearray:
+    async def _read_response(r: httpx.Response, deadline: Deadline, *, max_bytes: int | None = None) -> bytes | bytearray:
+        max_bytes = MAX_RESPONSE_BYTES if max_bytes is None else max_bytes
         if r.headers.get("content-encoding", "identity").strip().lower() != "identity":
             raise InferenceError("the model server returned an unsupported response encoding")
         try:
             declared = int(r.headers.get("content-length", "0"))
         except ValueError:
             declared = 0
-        if declared > MAX_RESPONSE_BYTES:
+        if declared > max_bytes:
             raise InferenceError("the model response exceeded the byte limit")
         # Injected transports can supply an already buffered response.
         if r.is_stream_consumed:
-            if len(r.content) > MAX_RESPONSE_BYTES:
+            if len(r.content) > max_bytes:
                 raise InferenceError("the model response exceeded the byte limit")
             return r.content
         payload = bytearray()
         async for chunk in r.aiter_raw():
             deadline.check()
-            if len(chunk) > MAX_RESPONSE_BYTES - len(payload):
+            if len(chunk) > max_bytes - len(payload):
                 raise InferenceError("the model response exceeded the byte limit")
             payload.extend(chunk)
         return payload

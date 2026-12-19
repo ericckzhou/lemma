@@ -32,6 +32,7 @@ class InferenceSettings(_Strict):
     model: str
     reasoning_effort: str | None = None
     context_window: int | None = Field(None, ge=1)
+    prompt_token_count_path: Literal["/v1/chat/completions/count_tokens"] | None = None
     extra_body: dict[str, Any] = {}  # model-specific request fields
     allow_remote: bool = False  # True lets repository contents leave this computer
 
@@ -39,6 +40,8 @@ class InferenceSettings(_Strict):
     def _validate_request_settings(self):
         if not self.allow_remote and not _is_loopback(urlsplit(self.base_url).hostname):
             raise ValueError("base_url is not on this computer; set allow_remote = true to permit that")
+        if self.prompt_token_count_path and not self.on_loopback:
+            raise ValueError("prompt token counting requires a loopback inference endpoint")
         effort, _ = self.effort()
         if effort is not None:
             if not isinstance(effort, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", effort):
@@ -52,6 +55,11 @@ class InferenceSettings(_Strict):
                 or self.extra_body.get("n", 1) != 1 or self.extra_body.get("stream", False) is not False):
             raise ValueError("extra_body cannot override generation accounting or enable streaming")
         return self
+
+    @property
+    def on_loopback(self) -> bool:
+        url = urlsplit(self.base_url)
+        return url.scheme in ("http", "https") and _is_loopback(url.hostname)
 
     @property
     def is_strata_qwen4(self) -> bool:
