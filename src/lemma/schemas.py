@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 Outcome = Literal["done", "limit_tool_calls", "limit_time", "limit_context", "truncated", "invalid_answer", "inference_error",
                   "cancelled"]
@@ -30,6 +30,7 @@ class Answer(BaseModel):
     status: Literal["answered", "insufficient"]
     answer: str
     evidence: list[Evidence] = []
+    coverage_gaps: list[str] = []
 
 
 class Finding(BaseModel):
@@ -39,6 +40,7 @@ class Finding(BaseModel):
     status: Literal["answered", "insufficient"]
     answer: str
     evidence: list[CheckedEvidence]
+    coverage_gaps: list[str] = []
 
 
 class Stats(BaseModel):
@@ -54,10 +56,12 @@ class Stats(BaseModel):
 
 
 class Report(BaseModel):
+    _checkpoints: dict[int, Finding] = PrivateAttr(default_factory=dict)
+
     run_id: str
     outcome: Outcome
     findings: list[Finding] = []
-    unanswered: list[int] = Field([], description="Question numbers, from 1, that got no answer.")
+    unanswered: list[int] = Field([], description="Question numbers, from 1, that got no completed answer.")
     references_valid: bool = Field(
         False,
         description="True when every question was answered or reported as insufficient, and every line cited was shown to the "
