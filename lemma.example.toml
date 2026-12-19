@@ -8,7 +8,8 @@ adapter = "strata"  # or "openai": any server that speaks /v1/chat/completions
 base_url = "http://127.0.0.1:8081"
 model = "qwen4-35b-a3b-gsq-rco-iq3_s"
 reasoning_effort = "low"   # default for Strata Qwen4
-# context_window = 100000  # optional, set to the deployed model's verified context window
+# context_window = 100000  # optional upper cap, in addition to discovered Strata capacity
+# prompt_token_count_path = "/v1/chat/completions/count_tokens"  # opt in only with a matching loopback Chat counter
 
 # PROVISIONAL: starting guesses, to be replaced by measured values.
 [limits]
@@ -16,7 +17,7 @@ max_questions = 1          # questions per task
 max_tool_calls = 25
 max_seconds = 300
 max_output_tokens = 16000  # per model turn
-context_budget = 100000    # estimated prompt and requested generation combined
+context_budget = 100000    # investigation ceiling for prompt plus requested generation
 # max_total_output_tokens = 16000  # optional aggregate cap across turns
 # max_total_input_tokens = 100000  # requires a verified prompt-token bound
 inference_retries = 0      # repeats after a pre-dispatch connection error

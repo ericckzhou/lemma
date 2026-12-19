@@ -1,0 +1,104 @@
+import json
+from functools import partial
+
+import anyio
+import pytest
+from conftest import FakeModel, answer, finding
+
+from lemma.config import Limits
+from lemma.inference import Completion, ContextOverflow, InferenceTimeout, Message, ProviderCapacity, ToolCall
+from lemma.loop import FINAL_CONTEXT, FINAL_REPORT_TOKENS, investigate
+from lemma.runlog import RunLog
+
+
+class MeteredModel(FakeModel):
+    async def complete(self, prompt, max_tokens, deadline):
+        self.allowances = [*getattr(self, "allowances", []), max_tokens]
+        return await super().complete(prompt, max_tokens, deadline)
+
+
+def run(ws, model, *, log=lambda event: None, questions=("Synthetic audit",), **limits):
+    return anyio.run(partial(investigate, list(questions), ws, model, Limits(**limits), log))
+
+
+@pytest.mark.parametrize("oversize", ["Read", "Grep"])
+def test_large_tool_batch_preserves_report_room_and_citation_visibility(ws, repo, oversize):
+    fixture = repo / "source.txt"
+    fixture.write_text("".join(f"entry {n}: 雨 · café · 🎵\n" for n in range(800)), encoding="utf-8")
+    call = {"path": "source.txt"}
+    if oversize == "Grep":
+        call["pattern"] = "entry"
+    first = [("Read", {"path": "src/app.py", "offset": 3, "limit": 1})]
+    model = MeteredModel(first, [(oversize, call)], answer(finding(coverage_gaps=["Other lines not investigated."])))
+    events = []
+
+    report = run(ws, model, log=events.append, context_budget=9000)
+
+    assert report.outcome == "limit_context"
+    assert report.unanswered == [1] and not report.references_valid
+    assert report.findings[0].evidence[0].valid
+    assert report.findings[0].coverage_gaps == ["Other lines not investigated."]
+    assert model.allowances[-1] >= FINAL_REPORT_TOKENS
+    assert model.seen[-1][:-1] == model.seen[-2]
+    assert model.seen[-1][-1].content == FINAL_CONTEXT
+    assert "source.txt" not in ws.seen
+    rejection = next(event for event in events if event["event"] == "context")
+    assert rejection["category"] == "final_reserve"
+    assert rejection["prompt_tokens"] + rejection["reserved_final_tokens"] > 9000
+    assert report.stats.requests == 3
+
+
+def test_context_discovery_and_diagnostics_are_distinct(ws, tmp_path):
+    class Discovered(MeteredModel):
+        context_window = 12000
+
+        async def discover_capacity(self, deadline):
+            return ProviderCapacity(context_window=10000, max_output_tokens=2000)
+
+    secret = "PRIVATE-Q-72fd"
+    log = RunLog(tmp_path / "metrics")
+    model = Discovered(answer(finding(status="insufficient", evidence=[])))
+    assert run(ws, model, questions=(secret,), context_budget=11000, log=log).outcome == "done"
+    content = log.path.read_text(encoding="utf-8")
+    assert secret not in content
+    request = next(row for row in map(json.loads, content.splitlines()) if row["event"] == "inference")
+    assert request["provider_context_window"] == 10000
+    assert request["configured_context_window"] == 12000
+    assert request["effective_context_window"] == 10000
+    assert request["context_budget"] == 11000
+    assert request["reserved_final_tokens"] == request["requested_output_tokens"] == 2000
+    assert request["prompt_source"] == "estimated"
+    assert request["estimated_prompt_tokens"] == request["prompt_tokens"] > request["input_tokens"]
+
+
+@pytest.mark.parametrize(("failure", "outcome"), [
+    (InferenceTimeout("stopped"), "limit_time"),
+    (ContextOverflow("provider context limit"), "limit_context"),
+])
+def test_checkpoint_precedes_tool_execution_and_survives_failure(ws, failure, outcome):
+    checkpoint = answer(finding(1, coverage_gaps=["Retry behaviour unchecked."]), finding(2, file="README.md", line=1))
+    next_tool = ToolCall("next", "Read", '{"path":"README.md"}')
+    model = MeteredModel([("Read", {"path": "src/app.py"})],
+                         Completion(Message("assistant", checkpoint, [next_tool]), input_tokens=100, output_tokens=10),
+                         failure)
+
+    report = run(ws, model, questions=("First", "Second"), max_questions=2)
+
+    assert report.outcome == outcome
+    assert report.unanswered == [1, 2] and not report.references_valid
+    assert [f.question for f in report.findings] == [1]
+    assert report.findings[0].evidence[0].quote == "TIMEOUT = 45"
+    assert report.findings[0].coverage_gaps == ["Retry behaviour unchecked."]
+
+
+def test_context_finalization_cannot_replace_a_valid_checkpoint_with_abstention(ws, repo):
+    (repo / "wide.txt").write_text("".join(f"{n}: {'é漢' * 40}\n" for n in range(100)), encoding="utf-8")
+    checkpoint = Completion(Message("assistant", answer(finding()), [ToolCall("wide", "Read", '{"path":"wide.txt"}')]),
+                            input_tokens=100, output_tokens=10)
+    model = MeteredModel([("Read", {"path": "src/app.py"})], checkpoint, answer(finding(status="insufficient", evidence=[])))
+
+    report = run(ws, model, context_budget=9000)
+
+    assert report.outcome == "limit_context" and not report.references_valid
+    assert report.findings[0].status == "answered" and report.findings[0].coverage_gaps
+    assert report.findings[0].evidence[0].valid
