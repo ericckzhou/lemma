@@ -45,6 +45,7 @@ class Completion:
     output_tokens: int | None = None
     cached_tokens: int | None = None
     reasoning_tokens: int | None = None
+    served_model: str | None = None  # the `model` the server named in its reply, if any
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Prompt:
     tokens: int
     verified_bound: bool = False
     estimated_tokens: int | None = None
+    calibrated: bool = False  # anchored on provider-reported usage for the prompt prefix
 
     @classmethod
     def estimate(cls, body: dict) -> "Prompt":
@@ -62,6 +64,15 @@ class Prompt:
         framing = 256 + 16 * (len(body["messages"]) + len(body["tools"]))
         estimate = len(payload) + framing
         return cls(body, estimate, estimated_tokens=estimate)
+
+
+MESSAGE_FRAMING = 16  # per-entry template headroom, as in Prompt.estimate
+
+
+def estimate_messages(messages: list[Message]) -> int:
+    """The wire estimate of `messages` alone, with the same per-entry headroom as Prompt.estimate."""
+    payload = json.dumps([_wire(m) for m in messages], ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return len(payload.encode("utf-8")) + MESSAGE_FRAMING * len(messages)
 
 
 @dataclass(frozen=True)
@@ -186,6 +197,10 @@ class OpenAICompatible:
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    @staticmethod
+    def estimate_messages(messages: list[Message]) -> int:
+        return estimate_messages(messages)
 
     def prepare(self, messages: list[Message], tools: list[Tool]) -> Prompt:
         extra = {k: v for k, v in self.extra.items() if k != "max_tokens"}
@@ -333,8 +348,10 @@ class OpenAICompatible:
                       if prompt_tokens is not None else None)
             reasoning = (_usage_count(details.get("completion_tokens_details"), "reasoning_tokens", completion_tokens)
                          if completion_tokens is not None else None)
+            served = d.get("model")
+            served = served if isinstance(served, str) and 0 < len(served) <= 200 else None
             return Completion(Message("assistant", raw.get("content") or "", calls, raw=raw), choice.get("finish_reason") == "length",
-                              prompt_tokens, completion_tokens, cached, reasoning)
+                              prompt_tokens, completion_tokens, cached, reasoning, served)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError) as exc:
             raise InferenceError("the model server sent a reply Lemma cannot read") from exc
 

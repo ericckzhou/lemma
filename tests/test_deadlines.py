@@ -50,6 +50,8 @@ def test_mcp_structural_rejection_releases_admission(repo, settings, monkeypatch
 
     def handler(request):
         nonlocal dispatched
+        if request.url.path == "/v1/models":  # capacity discovery: metadata, not an inference dispatch
+            return httpx.Response(404)
         dispatched += 1
         if dispatched == 1:
             return httpx.Response(200, stream=RejectedBody())
@@ -203,6 +205,8 @@ def test_mcp_cancellation_keeps_admission_until_http_cleanup(repo, settings):
 
         async def handle(request):
             nonlocal requests
+            if request.url.path == "/v1/models":  # capacity discovery: metadata, not an inference dispatch
+                return httpx.Response(404)
             requests += 1
             if requests == 1:
                 return httpx.Response(200, stream=ResponseBody())
@@ -327,9 +331,20 @@ def test_deadline_disconnects_a_real_httpx_socket_from_a_local_stub(repo, settin
         async def serve(stream):
             async with stream:
                 request = b""
-                while b"\r\n\r\n" not in request:
-                    request += await stream.receive()
-                headers, body = request.split(b"\r\n\r\n", 1)
+                while True:
+                    try:
+                        while b"\r\n\r\n" not in request:
+                            request += await stream.receive()
+                    except anyio.EndOfStream:
+                        if request:
+                            raise
+                        return  # the client closed a discovery connection; inference uses another
+                    headers, body = request.split(b"\r\n\r\n", 1)
+                    if not headers.startswith(b"GET /v1/models "):
+                        break
+                    # Capacity discovery: answer it and keep the connection for the inference request.
+                    await stream.send(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    request = body
                 length = next(int(line.split(b":", 1)[1]) for line in headers.lower().split(b"\r\n")
                               if line.startswith(b"content-length:"))
                 while len(body) < length:

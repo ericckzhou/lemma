@@ -14,12 +14,17 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")  # a misspelled setting is an error, not silently ignored
 
 
+DEFAULT_CONTEXT_BUDGET = 100_000  # only when no window is configured, advertised or budgeted
+
+
 class Limits(_Strict):
     max_questions: int = Field(1, ge=1)
     max_tool_calls: int = Field(25, ge=1)
     max_seconds: float = Field(300, gt=0, allow_inf_nan=False)
     max_output_tokens: int = Field(16_000, ge=1)
-    context_budget: int = Field(100_000, ge=1)
+    # Optional ceiling. Unset: the smallest known window (inference.context_window, the window the server
+    # advertises), or DEFAULT_CONTEXT_BUDGET when neither is known. Set: a cap that is always respected.
+    context_budget: int | None = Field(None, ge=1)
     max_total_input_tokens: int | None = Field(None, ge=1)
     max_total_output_tokens: int | None = Field(None, ge=1)
     inference_retries: int = Field(0, ge=0)

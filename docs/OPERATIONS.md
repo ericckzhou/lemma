@@ -72,6 +72,10 @@ that remains in the prompt. Lemma reopens the authorized file and compares
 its full digest before reusing any lines. Earlier messages stay intact for
 prefix caching.
 
+`stats.model` is the configured model name; `stats.served_models` lists the
+model ids the server named in its replies (empty when it named none), so a
+caller can compare what answered with what was configured.
+
 `references_valid` requires a usable entry for every question and valid
 references wherever present. An `answered` finding needs evidence and an
 `insufficient` finding may have none. Interpret the flag alongside
@@ -138,12 +142,19 @@ result returned from that final turn is checked as usual and marked
 `limit_tool_calls`.
 
 - **Context and per-turn generation.** Lemma uses the smallest of the
-  investigation budget, the optional configured context cap, and any
-  advertised provider capacity. It limits generation by the available
+  optional `limits.context_budget`, the optional configured context cap, and
+  any advertised provider capacity; when none of them is known it uses
+  100,000 tokens. An unset budget no longer caps an advertised larger window. It limits generation by the available
   context and by the applicable output limits. When a counter can measure
   the same Chat Completions request, Lemma uses that result. Otherwise it
   estimates from serialized UTF-8 bytes plus framing headroom. Strata's
   Anthropic token counter measures a different request format.
+  After a reply that reports both prompt and completion tokens, the next
+  estimate starts from those provider counts for the conversation so far
+  and byte-estimates only the messages added since (`prompt_source`
+  `calibrated` in the metrics). The byte estimate alone overcounts typical
+  text several times; it remains the fallback when usage is not reported,
+  and a calibrated estimate is never larger than it.
 - **Final report reserve.** Before appending a tool turn, Lemma checks that
   the new prompt still leaves room for up to 4,096 report tokens, bounded
   by the applicable output limits. If the tool turn would consume that

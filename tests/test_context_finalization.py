@@ -113,3 +113,15 @@ def test_final_answer_with_coverage_gaps_is_incomplete_even_with_valid_citations
     assert report.outcome == "incomplete" and report.unanswered == [1]
     assert not report.references_valid and report.findings[0].evidence[0].valid
     assert report.findings[0].coverage_gaps == ["Caller behavior remains unverified."]
+
+
+def test_calls_after_an_overflowing_result_in_the_same_turn_are_not_run(ws, repo):
+    (repo / "big.txt").write_text("".join(f"entry {n}: synthetic\n" for n in range(800)), encoding="utf-8")
+    batch = [("Read", {"path": "big.txt"}), ("Read", {"path": "README.md"}), ("Read", {"path": "src/app.py"})]
+    model = MeteredModel(batch, answer(finding(status="insufficient", evidence=[])))
+
+    report = run(ws, model, context_budget=9000)
+
+    assert report.outcome == "limit_context"
+    assert report.stats.tool_calls == 1  # README.md and src/app.py were never read
+    assert "README.md" not in ws.seen and "big.txt" not in ws.seen

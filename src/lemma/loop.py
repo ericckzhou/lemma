@@ -8,9 +8,9 @@ from uuid import uuid4
 import anyio
 
 from . import evidence
-from .config import Limits
+from .config import DEFAULT_CONTEXT_BUDGET, Limits
 from .deadline import Deadline, Stopped
-from .inference import Completion, ContextOverflow, Inference, InferenceError, InferenceTimeout, Message, Prompt, Tool, Unavailable
+from .inference import MESSAGE_FRAMING, Completion, ContextOverflow, Inference, InferenceError, InferenceTimeout, Message, Prompt, Tool, Unavailable
 from .schemas import Answer, Finding, Report, Stats
 from .workspace import Refused, ToolError, Workspace
 
@@ -54,6 +54,8 @@ FINAL_REPORT_TOKENS = 4096
 # Covers the short closing instruction in the fallback wire estimator. The
 # actual closing prompt is also checked by the same admission gate.
 FINAL_MESSAGE_HEADROOM = 256
+# Added to a calibrated prompt estimate for template tokens around the new messages.
+CALIBRATION_HEADROOM = 64
 
 
 def new_report(model: str) -> Report:
@@ -164,6 +166,8 @@ class _Run:
         self.capped, self.not_run = False, 0
         self.context_capped = False
         self.provider_window = self.provider_output = None
+        # (messages asked, the reply, provider input tokens, provider output tokens) of the last reply.
+        self.anchor: tuple[tuple[Message, ...], Message, int, int] | None = None
 
     async def discover_capacity(self) -> None:
         discover = getattr(self.llm, "discover_capacity", None)
@@ -188,7 +192,9 @@ class _Run:
                    "configured_context_window": self.llm.context_window,
                    "effective_context_window": self.context_window, "reserved_final_tokens": self.final_reserve}
         if prompt is not None:
-            metrics.update(prompt_tokens=prompt.tokens, prompt_source="verified" if prompt.verified_bound else "estimated",
+            source = ("verified" if prompt.verified_bound else "calibrated" if getattr(prompt, "calibrated", False)
+                      else "estimated")
+            metrics.update(prompt_tokens=prompt.tokens, prompt_source=source,
                            estimated_prompt_tokens=getattr(prompt, "estimated_tokens", None))
         return metrics
 
@@ -196,6 +202,7 @@ class _Run:
         self.deadline.check()
         try:
             prompt = await anyio.to_thread.run_sync(self.llm.prepare, messages, TOOLS)
+            prompt = self.calibrate(messages, prompt)
             measure = getattr(self.llm, "measure", None)
             if measure is not None:
                 prompt = await measure(prompt, self.deadline)
@@ -203,6 +210,26 @@ class _Run:
             raise Stopped("inference_error", str(exc)) from exc
         self.deadline.check()
         return prompt
+
+    def calibrate(self, messages: list[Message], prompt: Prompt) -> Prompt:
+        """Bound the prompt by the provider's own count for the prefix it already saw, plus a wire estimate of
+        what was appended. The byte estimate overcounts typical text several times; anchoring keeps that
+        overcount to the newest messages. Never above the plain estimate; unchanged without reported usage."""
+        estimate = getattr(self.llm, "estimate_messages", None)
+        if self.anchor is None or estimate is None or prompt.verified_bound:
+            return prompt
+        prefix, reply, input_tokens, output_tokens = self.anchor
+        if len(messages) < len(prefix) or any(a is not b for a, b in zip(prefix, messages)):
+            return prompt
+        rest = messages[len(prefix):]
+        tokens = input_tokens + CALIBRATION_HEADROOM
+        if rest and rest[0] is reply:  # the reply as sent back costs at most what the provider generated
+            tokens += output_tokens + MESSAGE_FRAMING
+            rest = rest[1:]
+        tokens += estimate(rest)
+        if tokens >= prompt.tokens:
+            return prompt
+        return Prompt(prompt.body, tokens, estimated_tokens=prompt.estimated_tokens, calibrated=True)
 
     def write(self, event: dict) -> None:
         self.log({"run_id": self.run_id, **event})
@@ -213,7 +240,7 @@ class _Run:
     async def end(self, report: Report, admitted: float) -> None:
         ended = time.monotonic()
         report.stats.seconds = round(ended - self.deadline.started, 1)
-        stats = report.stats.model_dump(exclude={"model"})
+        stats = report.stats.model_dump(exclude={"model", "served_models"})  # model ids stay out of metrics
         await self.record({"event": "end", "outcome": report.outcome, **stats,
                            "queue_seconds": round(admitted - self.deadline.started, 3),
                            "active_seconds": round(ended - admitted, 3), "verification_seconds": self.verification_seconds,
@@ -249,6 +276,8 @@ class _Run:
         prompt = await self.prepare(messages)
         while True:
             reply = await self.ask(prompt)
+            if reply.input_tokens is not None and reply.output_tokens is not None:
+                self.anchor = (tuple(messages), reply.message, reply.input_tokens, reply.output_tokens)
             if reply.truncated:
                 raise Stopped("truncated", "the model's reply was cut off at max_output_tokens or the end of its context")
             if not reply.message.tool_calls:
@@ -261,7 +290,9 @@ class _Run:
             # withheld tool result must not make a line eligible for citation.
             seen = {name: lines.copy() for name, lines in self.ws.seen.items()}
             pending = [reply.message]
-            for call in reply.message.tool_calls:
+            overflowed = None
+            calls = reply.message.tool_calls
+            for i, call in enumerate(calls):
                 if self.stats.tool_calls >= self.limits.max_tool_calls:
                     # Every call gets a reply, and the request after it keeps the same tools, so the prompt prefix holds.
                     self.capped, self.not_run, out = True, self.not_run + 1, NOT_RUN
@@ -269,12 +300,21 @@ class _Run:
                     out = await anyio.to_thread.run_sync(self.use, call.name, call.arguments)
                 self.deadline.check()
                 pending.append(Message("tool", out, tool_call_id=call.id))
-            if self.capped:
+                if i + 1 < len(calls) and not prompt.verified_bound:
+                    # The prompt only grows with more results: once this partial turn leaves no report room,
+                    # the whole turn would not either, so the remaining calls are not run (their output
+                    # would be withheld). Skipped when an exact counter is in use: the estimate is an upper bound.
+                    partial_prompt = self.calibrate(messages + pending, await anyio.to_thread.run_sync(
+                        self.llm.prepare, messages + pending, TOOLS))
+                    if self.context_window - partial_prompt.tokens < self.final_reserve + FINAL_MESSAGE_HEADROOM:
+                        overflowed = partial_prompt
+                        break
+            if self.capped and overflowed is None:
                 # One last request, under the same deadline and token limits as every other.
                 pending.append(Message("user", FINAL))
-            candidate = await self.prepare(messages + pending)
+            candidate = overflowed or await self.prepare(messages + pending)
             closing_headroom = 0 if self.capped else FINAL_MESSAGE_HEADROOM
-            if self.context_window - candidate.tokens < self.final_reserve + closing_headroom:
+            if overflowed is not None or self.context_window - candidate.tokens < self.final_reserve + closing_headroom:
                 self.ws.seen = seen
                 self.context_capped = True
                 await self.record({"event": "context", "category": "final_reserve", **self.context_metrics(candidate)})
@@ -308,8 +348,8 @@ class _Run:
 
     @property
     def context_window(self) -> int:
-        budget = self.limits.context_budget
-        return min(budget, self.llm.context_window or budget, self.provider_window or budget)
+        known = [n for n in (self.limits.context_budget, self.llm.context_window, self.provider_window) if n]
+        return min(known) if known else DEFAULT_CONTEXT_BUDGET
 
     def account(self, prompt: Prompt, max_tokens: int, reply: Completion | None) -> dict:
         inp = reply.input_tokens if reply is not None else None
@@ -368,6 +408,9 @@ class _Run:
                 raise
             await self.record({"event": "inference", "seconds": time.monotonic() - began, "truncated": r.truncated,
                                **metrics, **self.account(prompt, max_tokens, r)})
+            served = getattr(r, "served_model", None)
+            if served and served not in self.stats.served_models:
+                self.stats.served_models.append(served)
             self.deadline.check()
             if (r.output_tokens or 0) > max_tokens:
                 raise Stopped("truncated", "the provider reported output beyond the requested token allowance")

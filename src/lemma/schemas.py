@@ -44,7 +44,8 @@ class Finding(BaseModel):
 
 
 class Stats(BaseModel):
-    model: str
+    model: str  # the configured model name
+    served_models: list[str] = []  # model ids the server named in its replies, in first-seen order
     seconds: float = 0
     requests: int = 0
     retries: int = 0
