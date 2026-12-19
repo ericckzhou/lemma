@@ -103,6 +103,8 @@ These are sizing allowances, not guarantees about provider serialization.
 Larger configured generations or provider-specific fields can hit the same
 ceiling. Rejected bodies are closed and reported as post-dispatch inference
 errors, with the full requested output allowance charged if usage is unknown.
+For HTTP 400 and 413 responses, Lemma looks for adapter-specific context
+overflow messages in the first 500 decoded characters of the bounded body.
 
 Before decoding successful JSON responses into Python objects, Lemma scans
 the response text for structure. It accepts at most 32 nested arrays or

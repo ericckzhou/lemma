@@ -153,6 +153,20 @@ def test_overflow_policy_uses_configured_adapter(adapter, detail, error):
     assert type(exc.value) is error
 
 
+@pytest.mark.parametrize("encoding,prefix,error", [
+    ("utf-8", 497, ContextOverflow),
+    ("utf-16", 497, ContextOverflow),
+    ("utf-8", 501, InferenceError),
+])
+def test_context_overflow_inspects_500_decoded_characters(encoding, prefix, error):
+    marker = "prompt is too long"
+    text = "€" * (prefix - len(marker)) + marker
+    with pytest.raises(error) as exc:
+        ask(lambda _: httpx.Response(413, headers={"Content-Type": f"text/plain; charset={encoding}"},
+                                    content=text.encode(encoding)))
+    assert type(exc.value) is error
+
+
 @pytest.mark.parametrize("raised,error", [(httpx.ConnectError("no"), Unavailable), (httpx.ReadTimeout("slow"), InferenceTimeout),
                                           (httpx.ReadError("interrupted after dispatch"), InferenceError)])
 def test_connection_errors(raised, error):

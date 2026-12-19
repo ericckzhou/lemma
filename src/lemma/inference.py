@@ -1,5 +1,6 @@
 """Model-agnostic inference through an OpenAI-compatible transport."""
 
+import codecs
 import json
 import re
 from dataclasses import dataclass, field
@@ -206,7 +207,7 @@ class OpenAICompatible:
         except httpx.HTTPError as exc:
             # A request may already be occupying a backend slot. Avoid dispatching a retry.
             raise InferenceError("the model request failed after possible dispatch") from exc
-        return await anyio.to_thread.run_sync(self._decode, r.status_code, payload)
+        return await anyio.to_thread.run_sync(self._decode, r, payload)
 
     @staticmethod
     async def _read_response(r: httpx.Response, deadline: Deadline) -> bytes | bytearray:
@@ -231,11 +232,17 @@ class OpenAICompatible:
             payload.extend(chunk)
         return payload
 
-    def _decode(self, status: int, payload: bytes | bytearray) -> Completion:
+    def _decode(self, response: httpx.Response, payload: bytes | bytearray) -> Completion:
+        status = response.status_code
         if status != 200:
             if status in (400, 413):
-                detail = payload[:500].decode("utf-8", "replace").lower()
-                if any(marker in detail for marker in self._overflow_markers):
+                chunks = (payload[i:i + 1024] for i in range(0, len(payload), 1024))
+                detail = ""
+                for text in codecs.iterdecode(chunks, response.encoding or "utf-8", errors="replace"):
+                    detail += text[:500 - len(detail)]
+                    if len(detail) == 500:
+                        break
+                if any(marker in detail.lower() for marker in self._overflow_markers):
                     raise ContextOverflow("the model server rejected the context size")
             raise InferenceError(f"the model server returned HTTP {status}")
         try:
