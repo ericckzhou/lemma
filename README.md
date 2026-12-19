@@ -23,6 +23,20 @@ verification. The model can still get the answer wrong or miss relevant code.
 The example uses Strata with Qwen4-35B-A3B. For another OpenAI-compatible
 backend, configure the `openai` adapter. The model must support tool calls.
 
+For a loopback Strata server, Lemma reads the selected model's advertised
+capacity from `/v1/models` when available and uses it as the context window. The
+optional `inference.context_window` and `limits.context_budget`, when set, are caps
+that are always respected; with neither set and nothing advertised, the window is
+100,000 tokens.
+
+An operator-provided loopback counter can opt in through
+`inference.prompt_token_count_path = "/v1/chat/completions/count_tokens"`.
+It must accept the exact generation request body before the output limit is
+added and return `{"input_tokens": 123}` using the same chat template and
+tokenizer as generation. Lemma uses a conservative estimate when the counter
+is unavailable. Strata's `/v1/messages/count_tokens` counts Anthropic Messages
+requests, so Lemma's Chat Completions adapter cannot use it.
+
 ## Ask a question
 
 Example arguments to Lemma's one MCP tool, `investigate`:

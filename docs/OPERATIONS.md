@@ -15,7 +15,8 @@ accepted fields and defaults.
 | `skipped` | Directory-name patterns skipped by search traversal, such as dependency and build folders. Explicit reads can still reach eligible files there. |
 | `inference.adapter`, `inference.base_url`, `inference.model` | Select the adapter, HTTP endpoint and model identifier. Both adapters use `/v1/chat/completions`. They recognize different provider context-overflow messages. |
 | `inference.allow_remote` | Defaults to `false`, which restricts the configured host to `localhost` or a loopback IP literal. |
-| `inference.context_window` | Optional. Set it to the deployed model's verified context window if known. |
+| `inference.context_window` | Optional local context cap. Lemma also checks the advertised capacity for the configured model on loopback Strata. |
+| `inference.prompt_token_count_path` | Optional exact Chat Completions counter on the same loopback provider. See the example configuration for its request and response contract. |
 | `log_dir` | Local metrics directory. Defaults to `~/.lemma/logs`. |
 
 `inference.reasoning_effort` sets the effort sent to the backend. Strata's
@@ -66,12 +67,28 @@ authorized workspace and reads it once during verification. It compares
 the file's byte digest with the version observed and copies the quote from
 the recorded observation. Invalid references remain in the report with a
 reason. Verification is point-in-time, with no repository snapshot.
+Repeated Reads can refer to identical numbered lines in earlier tool output
+that remains in the prompt. Lemma reopens the authorized file and compares
+its full digest before reusing any lines. Earlier messages stay intact for
+prefix caching.
+
+`stats.model` is the configured model name; `stats.served_models` lists the
+model ids the server named in its replies (empty when it named none), so a
+caller can compare what answered with what was configured.
 
 `references_valid` requires a usable entry for every question and valid
 references wherever present. An `answered` finding needs evidence and an
 `insufficient` finding may have none. Interpret the flag alongside
 `outcome`, finding status, and warnings. The caller must judge whether the
 quoted lines support the answer.
+
+Assistant text accompanying tool calls can checkpoint structured findings
+against evidence already shown. A stopped investigation can retain these
+findings with coverage gaps. The outcome remains the stopping reason and
+unfinished questions remain listed in `unanswered`. Checkpoint citations
+were checked when recorded. They do not establish that the investigation
+covered the full question. A final reply that leaves questions unanswered
+or declares coverage gaps for them has the `incomplete` outcome.
 
 Grep and Glob report zero results within their searched scope. Tool output
 and report warnings flag omissions such as policy exclusions, access
@@ -84,7 +101,7 @@ and filters.
 
 `limits.max_seconds` starts in the MCP handler and includes admission,
 workspace opening, inference, tool work, and verification. An expired
-investigation returns `limit_time` without partial findings. Client
+investigation returns `limit_time` and any checked checkpoints. Client
 cancellation cancels the HTTP work and signals filesystem work to stop at
 its next checkpoint. The process admits one investigation at a time and
 holds the slot while in-flight OS work and cleanup finish. HTTP disconnect
@@ -124,19 +141,34 @@ already shown. The original deadline and token budgets still apply. A
 result returned from that final turn is checked as usual and marked
 `limit_tool_calls`.
 
-- **Context and per-turn generation.** Lemma reserves generation up to
-  `limits.max_output_tokens` within `limits.context_budget` and the smaller
-  configured `inference.context_window`, if set. It estimates the prompt
-  from serialized UTF-8 bytes plus framing headroom. Provider tokenization
-  and templates can differ.
+- **Context and per-turn generation.** Lemma uses the smallest of the
+  optional `limits.context_budget`, the optional configured context cap, and
+  any advertised provider capacity; when none of them is known it uses
+  100,000 tokens. An unset budget no longer caps an advertised larger window. It limits generation by the available
+  context and by the applicable output limits. When a counter can measure
+  the same Chat Completions request, Lemma uses that result. Otherwise it
+  estimates from serialized UTF-8 bytes plus framing headroom. Strata's
+  Anthropic token counter measures a different request format.
+  After a reply that reports both prompt and completion tokens, the next
+  estimate starts from those provider counts for the conversation so far
+  and byte-estimates only the messages added since (`prompt_source`
+  `calibrated` in the metrics). The byte estimate alone overcounts typical
+  text several times; it remains the fallback when usage is not reported,
+  and a calibrated estimate is never larger than it.
+- **Final report reserve.** Before appending a tool turn, Lemma checks that
+  the new prompt still leaves room for up to 4,096 report tokens, bounded
+  by the applicable output limits. If the tool turn would consume that
+  reserve, Lemma keeps the previous prompt prefix and requests a report
+  from the evidence already shown. The closing prompt must pass the same
+  admission checks. A report from this path remains `limit_context`.
 - **Aggregate generation.** Optional `limits.max_total_output_tokens`
   constrains what Lemma requests across attempts. After a possible
   dispatch, usage that is missing is charged at the full allowance for that
   request. This accounting depends on the provider honoring requested
   limits and reporting usage correctly.
 - **Aggregate input.** Optional `limits.max_total_input_tokens` requires a
-  verified prompt-token bound. Setting it with either shipped adapter
-  prevents inference dispatch because both adapters estimate prompt size.
+  verified prompt-token bound. When the exact counter is unavailable,
+  Lemma refuses inference under this aggregate limit.
 - **Tool output.** `limits.max_tool_chars` caps the complete text of each
   model-visible tool reply, including footers, scope and truncation notices,
   and errors. The limit counts characters, independent of UTF-8 byte length.
@@ -152,7 +184,8 @@ The values in the example config are starting points. The
 Report token totals sum provider-reported usage. Missing usage can leave
 totals incomplete. The budget estimates are tracked separately from these
 totals. Run logs are local JSONL with an allowlist of metrics such as
-timing, counts, token usage, outcome and effort category. Lemma's run logger
+timing, counts, context capacity, prompt estimates, rejected tool-turn budgets,
+read overlap counts, token usage, outcome and effort category. Lemma's run logger
 omits prompts, paths, tool outputs, findings and provider response bodies.
 Earlier versions may have left content in existing logs. Keep the log
 directory private and review client and inference-server logging separately.

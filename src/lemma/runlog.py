@@ -12,14 +12,15 @@ from typing import get_args
 from .schemas import Outcome
 
 log = logging.getLogger("lemma")
-_EVENTS = {"start", "tool", "inference", "inference_error", "end"}
+_EVENTS = {"start", "tool", "inference", "inference_error", "context", "end"}
 _CHOICES = {
     "outcome": set(get_args(Outcome)),
     "effort": {"off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "custom", "omitted"},
     "effort_source": {"configured", "legacy", "default", "omitted"},
     "name": {"Read", "Grep", "Glob", "unknown"},
-    "category": {"failed", "refused", "timeout", "overflow", "unavailable", "cancelled"},
-    "prompt_source": {"estimated", "verified"},
+    "category": {"failed", "refused", "timeout", "overflow", "unavailable", "cancelled",
+                 "final_reserve", "no_room", "rejected"},
+    "prompt_source": {"estimated", "calibrated", "verified"},
 }
 _NUMBERS = {
     "max_questions", "question_count", "seconds", "queue_seconds", "active_seconds", "verification_seconds",
@@ -28,6 +29,9 @@ _NUMBERS = {
     "new_prompt_tokens", "reasoning_tokens", "input_charged", "output_charged", "unknown_usage_attempts",
     "peak_context", "calls_not_run",
     "files_read", "bytes_read", "verification_files", "verification_bytes",
+    "context_budget", "provider_context_window", "configured_context_window", "effective_context_window",
+    "reserved_final_tokens", "estimated_prompt_tokens",
+    "repeated_reads", "overlapping_ranges", "overlapping_lines", "compacted_lines",
 }
 
 

@@ -14,12 +14,17 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")  # a misspelled setting is an error, not silently ignored
 
 
+DEFAULT_CONTEXT_BUDGET = 100_000  # only when no window is configured, advertised or budgeted
+
+
 class Limits(_Strict):
     max_questions: int = Field(1, ge=1)
     max_tool_calls: int = Field(25, ge=1)
     max_seconds: float = Field(300, gt=0, allow_inf_nan=False)
     max_output_tokens: int = Field(16_000, ge=1)
-    context_budget: int = Field(100_000, ge=1)
+    # Optional ceiling. Unset: the smallest known window (inference.context_window, the window the server
+    # advertises), or DEFAULT_CONTEXT_BUDGET when neither is known. Set: a cap that is always respected.
+    context_budget: int | None = Field(None, ge=1)
     max_total_input_tokens: int | None = Field(None, ge=1)
     max_total_output_tokens: int | None = Field(None, ge=1)
     inference_retries: int = Field(0, ge=0)
@@ -32,6 +37,7 @@ class InferenceSettings(_Strict):
     model: str
     reasoning_effort: str | None = None
     context_window: int | None = Field(None, ge=1)
+    prompt_token_count_path: Literal["/v1/chat/completions/count_tokens"] | None = None
     extra_body: dict[str, Any] = {}  # model-specific request fields
     allow_remote: bool = False  # True lets repository contents leave this computer
 
@@ -39,6 +45,8 @@ class InferenceSettings(_Strict):
     def _validate_request_settings(self):
         if not self.allow_remote and not _is_loopback(urlsplit(self.base_url).hostname):
             raise ValueError("base_url is not on this computer; set allow_remote = true to permit that")
+        if self.prompt_token_count_path and not self.on_loopback:
+            raise ValueError("prompt token counting requires a loopback inference endpoint")
         effort, _ = self.effort()
         if effort is not None:
             if not isinstance(effort, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", effort):
@@ -52,6 +60,11 @@ class InferenceSettings(_Strict):
                 or self.extra_body.get("n", 1) != 1 or self.extra_body.get("stream", False) is not False):
             raise ValueError("extra_body cannot override generation accounting or enable streaming")
         return self
+
+    @property
+    def on_loopback(self) -> bool:
+        url = urlsplit(self.base_url)
+        return url.scheme in ("http", "https") and _is_loopback(url.hostname)
 
     @property
     def is_strata_qwen4(self) -> bool:
