@@ -197,7 +197,7 @@ def test_example_config_loads_and_typos_are_errors(tmp_path):
 def test_mcp_tool_end_to_end(repo, settings, tmp_path):
     async def go():
         model = FakeModel([("Read", {"path": "src/app.py"})], answer(finding()))
-        async with connect(server.build(settings, model)._mcp_server) as client:
+        async with connect(server.build(settings, model, git_sha="a" * 40)._mcp_server) as client:
             (tool,) = (await client.list_tools()).tools
             ok = await client.call_tool("investigate", {"root": str(repo), "questions": ["timeout?"]})
             refused = await client.call_tool("investigate", {"root": str(tmp_path), "questions": ["timeout?"]})
@@ -207,5 +207,21 @@ def test_mcp_tool_end_to_end(repo, settings, tmp_path):
     tool, ok, refused, many = anyio.run(go)
     assert tool.name == "investigate" and tool.annotations.readOnlyHint and "at most 1" in tool.description
     assert not ok.isError and ok.structuredContent["references_valid"] and ok.structuredContent["stats"]["model"] == "fake"
+    assert ok.structuredContent["stats"]["lemma_git_sha"] == "a" * 40
+    assert ok.structuredContent["stats"]["effective_context_window"] == 100_000
+    assert ok.structuredContent["stats"]["rejected_prompt_estimate"] is None
+    rows = [json.loads(line) for path in settings.log_dir.glob("*.jsonl") for line in path.read_text().splitlines()]
+    metrics = [row for row in rows if row["run_id"] == ok.structuredContent["run_id"]]
+    assert metrics and all(row["lemma_git_sha"] == "a" * 40 for row in metrics if row["event"] != "tool")
     assert refused.isError and "approved" in refused.content[0].text
     assert many.isError and "between 1 and 1" in many.content[0].text
+
+
+def test_version_reports_checkout_without_loading_config(monkeypatch, capsys):
+    monkeypatch.setattr(server, "loaded_git_sha", lambda: "a" * 40)
+    monkeypatch.setattr(server, "version", lambda name: "0.1.0")
+    monkeypatch.setattr(server.sys, "argv", ["lemma-mcp", "--version", "--config", "missing.toml"])
+
+    server.main()
+
+    assert capsys.readouterr().out == f"lemma-mcp 0.1.0 (git {'a' * 40})\n"

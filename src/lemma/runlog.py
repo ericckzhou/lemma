@@ -30,7 +30,7 @@ _NUMBERS = {
     "peak_context", "calls_not_run",
     "files_read", "bytes_read", "verification_files", "verification_bytes",
     "context_budget", "provider_context_window", "configured_context_window", "effective_context_window",
-    "reserved_final_tokens", "estimated_prompt_tokens",
+    "reserved_final_tokens", "estimated_prompt_tokens", "rejected_prompt_estimate",
     "repeated_reads", "overlapping_ranges", "overlapping_lines", "compacted_lines",
 }
 
@@ -46,6 +46,9 @@ class RunLog:
         if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
             return
         metrics = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": kind, "run_id": run_id}
+        git_sha = event.get("lemma_git_sha")
+        if isinstance(git_sha, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", git_sha):
+            metrics["lemma_git_sha"] = git_sha
         for key, choices in _CHOICES.items():
             value = event.get(key)
             if type(value) is str and value in choices:

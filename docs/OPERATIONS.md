@@ -187,5 +187,12 @@ totals. Run logs are local JSONL with an allowlist of metrics such as
 timing, counts, context capacity, prompt estimates, rejected tool-turn budgets,
 read overlap counts, token usage, outcome and effort category. Lemma's run logger
 omits prompts, paths, tool outputs, findings and provider response bodies.
+Each investigation report also records the loaded Lemma checkout SHA when
+available, the effective context window after discovery, and the raw estimate
+of the latest prompt withheld by a local budget check. The same fields are
+available in the local metrics. Axiom retains the report in the attempt
+directory. Use `lemma-mcp --version` to check the package version and checkout
+SHA through the configured executable without starting the server.
+
 Earlier versions may have left content in existing logs. Keep the log
 directory private and review client and inference-server logging separately.
