@@ -1,6 +1,7 @@
 """Model-agnostic inference through an OpenAI-compatible transport."""
 
 import json
+import re
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Protocol
@@ -112,6 +113,49 @@ _OVERFLOW_MARKERS = {
 # Allows 128 wire bytes per token across the default 100,000-token
 # context budget, with room for the response envelope.
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_JSON_DEPTH = 32
+MAX_JSON_CONTAINER_ENTRIES = 4096
+MAX_JSON_VALUES = 32768
+_JSON_STRUCTURE = re.compile(r'["{},\[\]]')
+_JSON_STRING_CONTROL = re.compile(r'["\\]')
+_JSON_EMPTY_TAIL = re.compile(r"[ \t\n\r]*[}\]]")
+
+
+def _check_json_structure(text: str) -> None:
+    """Bound the shape of valid JSON before the standard decoder allocates its objects."""
+    entries: list[int] = []
+    values = 1  # The root. Each array item or object member contributes one more value.
+    pos = 0
+    while token := _JSON_STRUCTURE.search(text, pos):
+        char = token[0]
+        pos = token.end()
+        if char == '"':
+            # Skip escaped characters and punctuation inside strings. json.loads
+            # handles syntax validation, including escape sequences.
+            while control := _JSON_STRING_CONTROL.search(text, pos):
+                pos = control.end()
+                if control[0] == '"':
+                    break
+                pos += 1
+            else:
+                raise ValueError("unterminated JSON string")
+        elif char in "[{":
+            if len(entries) >= MAX_JSON_DEPTH:
+                raise InferenceError("the model response exceeded the JSON nesting limit")
+            count = int(_JSON_EMPTY_TAIL.match(text, pos) is None)
+            entries.append(count)
+            values += count
+        elif char in "]}":
+            if not entries:
+                raise ValueError("unexpected JSON container end")
+            entries.pop()
+        elif entries:  # Comma separating items or members.
+            entries[-1] += 1
+            if entries[-1] > MAX_JSON_CONTAINER_ENTRIES:
+                raise InferenceError("the model response exceeded the JSON container entry limit")
+            values += 1
+        if values > MAX_JSON_VALUES:
+            raise InferenceError("the model response exceeded the JSON value limit")
 
 
 class OpenAICompatible:
@@ -195,7 +239,10 @@ class OpenAICompatible:
                     raise ContextOverflow("the model server rejected the context size")
             raise InferenceError(f"the model server returned HTTP {status}")
         try:
-            d = json.loads(payload)
+            # Use the same encoding detection as json.loads(bytes), including BOMs.
+            text = payload.decode(json.detect_encoding(payload), "surrogatepass")
+            _check_json_structure(text)
+            d = json.loads(text)
             choice, usage = d["choices"][0], d.get("usage")
             raw = choice["message"]
             calls = [ToolCall(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in raw.get("tool_calls") or []]

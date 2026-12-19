@@ -34,6 +34,43 @@ def assert_timed_out(report):
     assert not report["references_valid"] and report["findings"] == []
 
 
+def test_mcp_structural_rejection_releases_admission(repo, settings, monkeypatch):
+    monkeypatch.setattr(inference, "MAX_JSON_CONTAINER_ENTRIES", 2)
+    settings.limits.inference_retries = 1
+    dispatched = 0
+    closed = False
+
+    class RejectedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"[1,2,3]"
+
+        async def aclose(self):
+            nonlocal closed
+            closed = True
+
+    def handler(request):
+        nonlocal dispatched
+        dispatched += 1
+        if dispatched == 1:
+            return httpx.Response(200, stream=RejectedBody())
+        assert closed
+        return httpx.Response(200, json={"choices": [{"message": {"content": EMPTY_ANSWER}}]})
+
+    async def run():
+        adapter = inference.OpenAICompatible(settings.inference, httpx.MockTransport(handler))
+        try:
+            with anyio.fail_after(5):
+                async with connect(server.build(settings, adapter)) as client:
+                    rejected = await call(client, repo)
+                    assert rejected["outcome"] == "inference_error" and dispatched == 1
+                    assert (await call(client, repo))["outcome"] == "done"
+                    assert dispatched == 2
+        finally:
+            await adapter.aclose()
+
+    anyio.run(run)
+
+
 def test_deadline_covers_root_access_queue_and_cleanup(repo, settings, monkeypatch):
     async def run():
         root_entered = anyio.Event()

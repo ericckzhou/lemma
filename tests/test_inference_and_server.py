@@ -89,6 +89,44 @@ def test_inference_response_body_limit(monkeypatch, headers, extra, status, read
     assert closed == [True]
 
 
+@pytest.mark.parametrize("limit,threshold,at_limit,over_limit,error", [
+    ("MAX_JSON_DEPTH", 3, '{"x":[{}]}', '{"x":[[{}]]}', "nesting"),
+    ("MAX_JSON_CONTAINER_ENTRIES", 2, '{"a":1,"b":2}', '{"a":1,"b":2,"c":3}', "container entry"),
+    ("MAX_JSON_CONTAINER_ENTRIES", 2, '[{}, []]', '[{}, [], null]', "container entry"),
+    ("MAX_JSON_VALUES", 5, '{"a":[1,2],"b":{}}', '{"a":[1,2],"b":{"c":3}}', "value"),
+])
+def test_json_structure_exact_limits(monkeypatch, limit, threshold, at_limit, over_limit, error):
+    monkeypatch.setattr(inference, limit, threshold)
+    inference._check_json_structure(at_limit)
+    with pytest.raises(InferenceError, match=error):
+        inference._check_json_structure(over_limit)
+
+
+def test_json_structure_limit_precedes_standard_decoder(monkeypatch):
+    monkeypatch.setattr(inference, "MAX_JSON_DEPTH", 2)
+
+    def must_not_decode(*args, **kwargs):
+        pytest.fail("a response beyond the structure limit reached json.loads")
+
+    monkeypatch.setattr(inference.json, "loads", must_not_decode)
+    with pytest.raises(InferenceError, match="nesting limit"):
+        ask(lambda _: httpx.Response(200, content=b"[[[]]]"))
+
+
+def test_json_structure_ignores_punctuation_inside_provider_strings():
+    text = 'Reasoning: {"quoted": "[{},]"}, backslash \\ and 😶'
+    call = {"id": "c1", "function": {"name": "Read", "arguments": '{"path":"src/app.py"}'}}
+    body = json.dumps({
+        "choices": [{"message": {"reasoning_content": text, "tool_calls": [call]}}],
+        "usage": {"prompt_tokens": 15, "completion_tokens": 12,
+                  "completion_tokens_details": {"reasoning_tokens": 9}},
+    }, ensure_ascii=False).encode("utf-16")
+    result = ask(lambda _: httpx.Response(200, content=body))
+    assert result.message.raw["reasoning_content"] == text
+    assert result.message.tool_calls[0].arguments == call["function"]["arguments"]
+    assert (result.input_tokens, result.output_tokens, result.reasoning_tokens) == (15, 12, 9)
+
+
 @pytest.mark.parametrize("handler,error,retryable", [
     (reply(400, error="prompt is too long: 140000 tokens > 130000 maximum"), ContextOverflow, False),
     (reply(400, error="unknown model"), InferenceError, False),

@@ -146,17 +146,21 @@ def test_ambiguous_failure_charges_allowance_without_retry(ws):
     assert failure["output_charged"] == 20 and not failure["output_reported"]
 
 
-@pytest.mark.parametrize("disconnect", [False, True])
-def test_rejected_http_body_charges_allowance_without_retry(ws, monkeypatch, disconnect):
+@pytest.mark.parametrize("failure_mode", ["bytes", "disconnect", "structure"])
+def test_rejected_http_body_charges_allowance_without_retry(ws, monkeypatch, failure_mode):
     from lemma import inference
 
     monkeypatch.setattr(inference, "MAX_RESPONSE_BYTES", 32)
+    monkeypatch.setattr(inference, "MAX_JSON_DEPTH", 2)
     events = []
 
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self):
+            if failure_mode == "structure":
+                yield b"[[[]]]"
+                return
             yield b" " * 32
-            if disconnect:
+            if failure_mode == "disconnect":
                 raise httpx.ConnectError("body connection failed")
             yield b" "
 

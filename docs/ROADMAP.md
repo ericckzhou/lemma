@@ -82,9 +82,12 @@ multiple agents, automatic summarization, fine-tuning or any other change to the
 
 **Status:** Implemented. See the [HTTP response limit](OPERATIONS.md#deadlines-admission-and-budgets).
 
-- **Evidence.** [The HTTP adapter](../src/lemma/inference.py#L137-L164) reads the
-  full body before parsing it. The requested generation budget and deadline
-  leave the number of bytes retained by the client unbounded.
+- **Evidence.** The HTTP adapter previously read the full body before parsing
+  it. The requested generation budget and deadline left the number of bytes
+  retained by the client unbounded.
+- **Replacement.** [The HTTP adapter](../src/lemma/inference.py) limits body
+  bytes during the read, rejects compressed bodies, and checks JSON depth,
+  container entries and total values before constructing the decoded object graph.
 - **Proposed remediation.** Enforce a response-byte ceiling while reading,
   across successful and error responses. Account for content encoding and
   keep response cleanup, timeout classification and post-dispatch accounting.

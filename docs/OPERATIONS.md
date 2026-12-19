@@ -104,6 +104,17 @@ Larger configured generations or provider-specific fields can hit the same
 ceiling. Rejected bodies are closed and reported as post-dispatch inference
 errors, with the full requested output allowance charged if usage is unknown.
 
+Before decoding successful JSON responses into Python objects, Lemma scans
+the response text for structure. It accepts at most 32 nested arrays or
+objects, 4,096 entries in any one container, and 32,768 values across the
+response. The total counts the root and each array item or object member,
+including repeated members. Text in reasoning, content and tool arguments
+remains subject to the body-byte ceiling. Provider extensions with large
+structured metadata can hit these limits. The scanner counts structure and
+the standard decoder validates JSON syntax. The byte and structural limits
+bound the data accepted for decoding. Text conversion, decoder allocations
+and scheduling still affect memory use and execution time.
+
 `limits.max_questions` and `limits.max_tool_calls` bound the request and the
 tools it can run. If the model asks for calls beyond the cap, Lemma skips
 those calls and can make one final request for an answer from the material
