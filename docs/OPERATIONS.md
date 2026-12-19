@@ -1,0 +1,130 @@
+# Configuration and operations
+
+## Configuration
+
+Start with [`lemma.example.toml`](../lemma.example.toml). Lemma reads
+`~/.lemma/config.toml` by default. Set `LEMMA_CONFIG` to select another file or
+pass `--config <path>` to `lemma-mcp`, which takes precedence. Unknown settings
+are rejected. The [configuration model](../src/lemma/config.py) defines the
+accepted fields and defaults.
+
+| Setting | Purpose |
+| --- | --- |
+| `approved_roots` | Absolute paths. An investigation must name one of these directories or a descendant. The empty list allows no investigations. Within a run, tools are scoped to the requested root. |
+| `denied` | Case-insensitive name patterns added to the built-in deny list. |
+| `skipped` | Directory-name patterns skipped by search traversal, such as dependency and build folders. Explicit reads can still reach eligible files there. |
+| `inference.adapter`, `inference.base_url`, `inference.model` | Select the adapter, HTTP endpoint and model identifier. Both adapters use `/v1/chat/completions`. They recognize different provider context-overflow messages. |
+| `inference.allow_remote` | Defaults to `false`, which restricts the configured host to `localhost` or a loopback IP literal. |
+| `inference.context_window` | Optional. Set it to the deployed model's verified context window if known. |
+| `log_dir` | Local metrics directory. Defaults to `~/.lemma/logs`. |
+
+`inference.reasoning_effort` sets the effort sent to the backend. Strata's
+Qwen4 configuration defaults to `low` and accepts `off`, `low`, `high` and
+`xhigh`. Other Strata models omit the field. The generic adapter also omits it
+unless configured. Legacy `inference.extra_body.reasoning_effort` is accepted
+and must agree if both are set. The MCP caller's reasoning setting does not
+change the provider request.
+
+## Filesystem and trust boundaries
+
+Lemma authorizes file opens relative to held directory handles. It refuses
+escape from the requested root, symlinks, reparse points, and regular files
+with multiple hard links at access time. Denial is based on names and opened
+objects. Eligible files can contain secrets, and their bytes can change while
+being read. Keep roots and their parent directories under operator control
+and give the Lemma process only the OS access it needs.
+
+- **Windows.** Use absolute paths on fixed local NTFS. Lemma refuses UNC,
+  mapped or substituted drives and reparse points along the path. Open
+  workspace handles allow sharing for reads and writes and deny delete
+  sharing, which prevents rename and deletion of held objects. Existing
+  incompatible handles can cause access to fail.
+- **Linux.** Use x86-64 or ARM64 with `openat2`, a trusted mount namespace,
+  genuine procfs, and an ext4, XFS, Btrfs or tmpfs approved root. Lookups below
+  the approved root cannot cross mount boundaries, including bind mounts.
+  Objects are checked at access time. A concurrent rename can move an object
+  while a held descriptor still refers to it.
+
+Unsupported platforms and filesystems fail closed. The process itself uses
+HTTP for inference and may write local metrics. The model has no general
+network, execution or write tool. Lemma disables HTTP environment proxies
+and environment-provided `.netrc` authentication for inference. It sends
+questions and tool output to the configured endpoint. A loopback address
+places no restriction on what that endpoint does with the data afterward.
+The MCP caller receives findings and quoted evidence and can relay them.
+
+Repository text is untrusted input. The model is instructed to treat files
+as data, and the runtime limits what its tool calls can do. File text can
+still influence answers. Apply the same care when a parent agent consumes
+findings or quotations.
+
+## Evidence and search coverage
+
+Read and Grep record only fully shown lines as citable evidence. For each
+cited file that requires a content check, Lemma reopens it through the
+authorized workspace and reads it once during verification. It compares
+the file's byte digest with the version observed and copies the quote from
+the recorded observation. Invalid references remain in the report with a
+reason. Verification is point-in-time, with no repository snapshot.
+
+`references_valid` requires a usable entry for every question and valid
+references wherever present. An `answered` finding needs evidence and an
+`insufficient` finding may have none. Interpret the flag alongside
+`outcome`, finding status, and warnings. The caller must judge whether the
+quoted lines support the answer.
+
+Grep and Glob report zero results within their searched scope. Tool output
+and report warnings flag omissions such as policy exclusions, access
+failures, files Grep cannot read as text, shortened or omitted results, and
+search caps or timeouts. Coverage warnings can accompany valid citations.
+Even a search with no warnings is limited by its chosen path, pattern,
+and filters.
+
+## Deadlines, admission and budgets
+
+`limits.max_seconds` starts in the MCP handler and includes admission,
+workspace opening, inference, tool work, and verification. An expired
+investigation returns `limit_time` without partial findings. Client
+cancellation cancels the HTTP work and signals filesystem work to stop at
+its next checkpoint. The process admits one investigation at a time and
+holds the slot while in-flight OS work and cleanup finish. HTTP disconnect
+alone cannot establish when the inference engine releases its own slot.
+`limits.inference_retries` applies only to connection failures classified as
+pre-dispatch, within the original deadline.
+
+`limits.max_questions` and `limits.max_tool_calls` bound the request and the
+tools it can run. If the model asks for calls beyond the cap, Lemma skips
+those calls and can make one final request for an answer from the material
+already shown. The original deadline and token budgets still apply. A
+result returned from that final turn is checked as usual and marked
+`limit_tool_calls`.
+
+- **Context and per-turn generation.** Lemma reserves generation up to
+  `limits.max_output_tokens` within `limits.context_budget` and the smaller
+  configured `inference.context_window`, if set. It estimates the prompt
+  from serialized UTF-8 bytes plus framing headroom. Provider tokenization
+  and templates can differ.
+- **Aggregate generation.** Optional `limits.max_total_output_tokens`
+  constrains what Lemma requests across attempts. After a possible
+  dispatch, usage that is missing is charged at the full allowance for that
+  request. This accounting depends on the provider honoring requested
+  limits and reporting usage correctly.
+- **Aggregate input.** Optional `limits.max_total_input_tokens` requires a
+  verified prompt-token bound. Setting it with either shipped adapter
+  prevents inference dispatch because both adapters estimate prompt size.
+- **Tool output.** `limits.max_tool_chars` governs rendering and clipping,
+  with scope and truncation notices. It is separate from the file-size,
+  line-length and Grep limits in [`workspace.py`](../src/lemma/workspace.py).
+
+The values in the example config are starting points. The
+[benchmark settings](BENCHMARKS.md) document the conditions actually tested.
+
+## Usage and logs
+
+Report token totals sum provider-reported usage. Missing usage can leave
+totals incomplete. The budget estimates are tracked separately from these
+totals. Run logs are local JSONL with an allowlist of metrics such as
+timing, counts, token usage, outcome and effort category. Lemma's run logger
+omits prompts, paths, tool outputs, findings and provider response bodies.
+Earlier versions may have left content in existing logs. Keep the log
+directory private and review client and inference-server logging separately.

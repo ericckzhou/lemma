@@ -76,4 +76,35 @@ not rescored).
 Not planned until a measured failure calls for it: repository maps, symbol lookup, dependency graphs, embeddings,
 multiple agents, automatic summarization, fine-tuning or any other change to the model.
 
+## Maintenance backlog
+
+### Bound inference response bodies · Medium
+
+- **Evidence.** [The HTTP adapter](../src/lemma/inference.py#L137-L164) reads the
+  full body before parsing it. The requested generation budget and deadline
+  leave the number of bytes retained by the client unbounded.
+- **Proposed remediation.** Enforce a response-byte ceiling while reading,
+  across successful and error responses. Account for content encoding and
+  keep response cleanup, timeout classification and post-dispatch accounting.
+- **Acceptance.** Scripted transport tests cover the exact ceiling, oversized
+  bodies with and without a length header, encoded responses, and cancellation
+  during a read. Over-limit responses close promptly, produce a sanitized
+  inference error, and do not retry after dispatch. Normal replies and
+  provider context-overflow detection still work.
+
+### Enforce the full tool-result character budget · Low
+
+- **Evidence.** [Read's renderer](../src/lemma/workspace.py#L313-L335) counts
+  source lines before adding a footer and, when clipped, an incomplete-result
+  notice. Those additions can take the assembled result over
+  `limits.max_tool_chars`.
+- **Proposed remediation.** Reserve space for separators, footers and coverage
+  notices before retaining complete lines. Apply the same final character
+  bound to tool error replies, and record citable lines from the final result.
+- **Acceptance.** Offline tests verify that every Read, Grep and Glob reply,
+  including errors, fits the configured character budget. Cover exact fits,
+  Unicode, whole-file and partial reads, and clipping to zero source lines.
+  Omission notices and search warnings remain accurate. Only fully displayed
+  lines are citable.
+
 Development history: [dev-notes/INDEX.md](dev-notes/INDEX.md).

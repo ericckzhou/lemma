@@ -2,69 +2,88 @@
 
 *Small tasks. Verified results.*
 
-Lemma is an MCP server that delegates small, read-only repository investigations to a local language model, to save
-cloud context. It exposes one tool, `investigate`. It is built for `Qwen4-35B-A3B`; the architecture is model-agnostic.
+Lemma is a Model Context Protocol (MCP) server that delegates focused,
+read-only repository investigations to a local model. Lemma returns findings
+with source citations, so your coding agent can keep intermediate searches
+and file reads out of its own context.
 
-## Use
-1. Copy [lemma.example.toml](lemma.example.toml) to `~/.lemma/config.toml` and list your `approved_roots`.
-2. `uv sync`
-3. Point an MCP client at `uv run --directory <this folder> lemma-mcp`.
+**Lemma verifies the cited lines. You verify the conclusion.** It checks that
+the model saw each cited line in full and that the file's bytes match at
+verification. The model can still get the answer wrong or miss relevant code.
 
-Tests need no model server: `uv run pytest`
+## Quick start
 
-## Guarantees
-- **Read-only.** The model gets Read, Grep and Glob. Nothing writes, runs commands or reaches the network.
-- **Approved folders only.** Files open relative to an authorized directory handle. Symlinks, Windows reparse points,
-  multiply hard-linked files and names matching built-in secret patterns are refused; `denied` adds patterns.
-- **Local by default.** A model server on another computer is refused unless `allow_remote` is set.
-- **Bounded.** Time, tool calls, tokens and questions per task are capped, and the report names the cap hit. At the
-  tool-call cap, further calls are not run; the model gets one final request, under the same time and token limits,
-  to answer from what it has read. That answer is verified as usual and the outcome stays `limit_tool_calls`.
-- **Checked citations.** Each quote must have been shown in full, and its file's bytes must match the observed
-  version at verification time. Each cited file is read once and quotes are copied from the observation.
+1. With [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer, run `uv sync` from a Lemma checkout.
+2. Copy [`lemma.example.toml`](lemma.example.toml) to `~/.lemma/config.toml`.
+   Add the absolute paths you want to allow under `approved_roots`, and set
+   `inference.base_url` and `inference.model` to match your running inference server.
+3. Add a stdio server to your MCP client with command `uv` and arguments
+   `["run", "--directory", "<absolute path to Lemma>", "lemma-mcp"]`.
 
-## Not guaranteed
-`references_valid` means every cited line was shown to the model and is quoted exactly, **not** that the lines support
-the answer or that nothing was missed. Be wary of answers that say something doesn't exist.
+The example uses Strata with Qwen4-35B-A3B. For another OpenAI-compatible
+backend, configure the `openai` adapter. The model must support tool calls.
 
-The path policy checks names and opened objects, not contents: credentials in otherwise eligible files stay readable,
-and file contents can change during a read. Give the Lemma process only the OS read access it needs.
+## Ask a question
 
-## Filesystem requirements
-- **Windows:** absolute roots on a fixed, local NTFS volume. The root and its descendants are held open with rename and
-  delete sharing disabled. UNC paths, mapped or substituted drives and reparse points anywhere on the route are
-  rejected. Access may fail if another process holds incompatible handles.
-- **Linux (x86-64, ARM64):** requires `openat2`, a trusted mount namespace, genuine procfs, and an ext4, XFS, Btrfs or
-  tmpfs root. Lookups may not cross mount boundaries, including bind mounts. The opened object is authorized and
-  verified at access time; a concurrent rename can move it while the held descriptor still refers to it.
-- Keep roots and their parent namespace under operator control. Other platforms and filesystems are refused.
+Example arguments to Lemma's one MCP tool, `investigate`:
 
-## Deadlines
-`limits.max_seconds` runs from the MCP handler and covers admission, opening the workspace, model calls, tools and
-citation checks. A timeout returns `limit_time` without partial findings. Client cancellation cancels the HTTP request
-and stops filesystem work at its next checkpoint.
+```json
+{
+  "root": "/home/you/projects/sample",
+  "questions": ["What batch size does the import command use by default?"]
+}
+```
 
-An in-flight OS call can outlast the deadline; Lemma keeps its single admission slot until the call returns and
-resources close. A local HTTP disconnect does not show when the backend frees its engine slot. Configured retries
-cover only connection failures before dispatch, within the original deadline.
+Excerpt from an illustrative response:
 
-## Reasoning, tokens and logs
-- **Effort:** `inference.reasoning_effort` sets the effort sent. Strata Qwen4 defaults to `low` and accepts `off`,
-  `low`, `high` and `xhigh`; the OpenAI-compatible adapter omits it unless configured. Legacy
-  `extra_body.reasoning_effort` is still accepted and must match if both are set. The caller's MCP reasoning setting
-  has no effect. Logs record the value actually sent.
-- **Token budgets:** before each attempt Lemma conservatively estimates the prompt from serialized UTF-8 bytes plus
-  framing allowances; the provider's tokenizer may differ. Generation is reserved within `limits.context_budget` and,
-  if set, the smaller verified `inference.context_window`. Optional caps, unset by default:
-  `limits.max_total_output_tokens` caps requested generation across attempts, charging the full request when usage is
-  missing or dispatch may have occurred; `limits.max_total_input_tokens` needs a verified prompt-token bound, so it
-  blocks dispatch with the current estimation-only adapters. Report totals cover provider-reported usage, with a
-  warning when usage is incomplete.
-- **Search:** Grep and Glob qualify zero results by the searched scope. Output and warnings flag policy exclusions,
-  access failures, and budget or timeout limits. Search coverage is reported separately from citation validity.
-- **Logs:** JSONL run logs hold metrics (effort, outcome, elapsed time, counts, token usage) but no repository or
-  provider content. Logs from earlier versions may contain content; keep the log directory private.
+```json
+{
+  "outcome": "done",
+  "references_valid": true,
+  "findings": [
+    {
+      "question": 1,
+      "status": "answered",
+      "answer": "The import command uses a batch size of 50 by default.",
+      "evidence": [
+        {
+          "file": "cli.py",
+          "line": 12,
+          "quote": "    parser.add_argument(\"--batch-size\", type=int, default=50)",
+          "valid": true,
+          "problem": null
+        }
+      ]
+    }
+  ]
+}
+```
 
-## Provisional
-Every `[limits]` value is a guess until measured. Lemma has no opinion yet on splitting work into tasks, when to
-delegate, or which models to trust; that is left to the caller.
+## How it works and where it stops
+
+- **Read-only tools.** The model gets Read, Grep and Glob within the selected
+  repository. It has no tool for editing files, running commands or making
+  network requests.
+- **Budgets and coverage.** Lemma limits questions, tool calls and time, and
+  applies token budgets before inference. Check the outcome and warnings for
+  incomplete searches. An OS call can outlast the deadline, and engine
+  cleanup can outlast the HTTP connection.
+- **Data exposure.** Lemma sends questions and tool output to the configured
+  inference endpoint and returns cited text to the MCP caller. Read-only
+  access can still disclose secrets in eligible files. Loopback is the
+  default endpoint policy. Privacy also depends on the client and on what
+  the inference server stores or forwards.
+- **Platform support.** Use Windows on a fixed local NTFS volume or Linux
+  (x86-64 or ARM64) with `openat2` and a supported filesystem.
+  See [filesystem and trust requirements](docs/OPERATIONS.md#filesystem-and-trust-boundaries).
+
+## Benchmarks
+
+In a historical comparison on one synthetic repository, replacing a Hermes
+child agent with Lemma reduced combined parent and child input tokens by 51%.
+The Lemma-child arm answered 78 of 90 correctly, compared with 86 of 90 for
+the Hermes-child arm.
+[Methodology, repeat evaluation and citation results](docs/BENCHMARKS.md).
+
+[Configuration and operational limits](docs/OPERATIONS.md) ·
+[Development notes](docs/dev-notes/INDEX.md)
