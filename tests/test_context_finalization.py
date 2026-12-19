@@ -102,3 +102,14 @@ def test_context_finalization_cannot_replace_a_valid_checkpoint_with_abstention(
     assert report.outcome == "limit_context" and not report.references_valid
     assert report.findings[0].status == "answered" and report.findings[0].coverage_gaps
     assert report.findings[0].evidence[0].valid
+
+
+def test_final_answer_with_coverage_gaps_is_incomplete_even_with_valid_citations(ws):
+    model = MeteredModel([("Read", {"path": "src/app.py"})],
+                         answer(finding(coverage_gaps=["Caller behavior remains unverified."])))
+
+    report = run(ws, model)
+
+    assert report.outcome == "incomplete" and report.unanswered == [1]
+    assert not report.references_valid and report.findings[0].evidence[0].valid
+    assert report.findings[0].coverage_gaps == ["Caller behavior remains unverified."]

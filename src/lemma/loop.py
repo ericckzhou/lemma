@@ -62,8 +62,9 @@ def new_report(model: str) -> Report:
 
 def stopped_report(report: Report, questions: int, deadline: Deadline, stop: Stopped) -> Report:
     stats = report.stats.model_copy(update={"seconds": round(time.monotonic() - deadline.started, 1)})
+    findings = [_partial(f) for f in report._checkpoints.copy().values()]
     return Report(run_id=report.run_id, outcome=stop.outcome, error=stop.error,
-                  findings=[_partial(f) for f in report._checkpoints.copy().values()],
+                  findings=findings, warnings=["Partial citations were checked at their checkpoints."] if findings else [],
                   unanswered=list(range(1, questions + 1)), stats=stats)
 
 
@@ -113,6 +114,18 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
             report.findings = [_partial(f) for f in findings.values()]
             report.unanswered = list(range(1, len(questions) + 1))
             report.references_valid = False
+        elif report.outcome == "done":
+            gaps = set(report.unanswered)
+            gaps.update(f.question for f in report.findings if f.coverage_gaps)
+            if gaps:
+                report.outcome = "incomplete"
+                report.error = "The report leaves some questions or requested coverage incomplete."
+                report.references_valid = False
+                report.unanswered = sorted(gaps)
+                answered = {f.question for f in report.findings}
+                for question in sorted(gaps - answered):
+                    if question in report._checkpoints:
+                        report.findings.append(_partial(report._checkpoints[question]))
         judged = True
         deadline.check()
     except Stopped as stop:
@@ -130,7 +143,7 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
         report.warnings.append("Token totals include only provider-reported usage. Some attempts did not report complete usage.")
     report.warnings.extend(ws.search_warnings())
     await run.end(report, admitted)
-    if judged and report.outcome in ("done", "limit_tool_calls", "limit_context"):
+    if judged:
         try:
             deadline.check()
         except Stopped as stop:

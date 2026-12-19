@@ -83,7 +83,8 @@ against evidence already shown. A stopped investigation can retain these
 findings with coverage gaps. The outcome remains the stopping reason and
 unfinished questions remain listed in `unanswered`. Checkpoint citations
 were checked when recorded. They do not establish that the investigation
-covered the full question.
+covered the full question. A final reply that leaves questions unanswered
+or declares coverage gaps for them has the `incomplete` outcome.
 
 Grep and Glob report zero results within their searched scope. Tool output
 and report warnings flag omissions such as policy exclusions, access

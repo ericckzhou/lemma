@@ -4,8 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
-Outcome = Literal["done", "limit_tool_calls", "limit_time", "limit_context", "truncated", "invalid_answer", "inference_error",
-                  "cancelled"]
+Outcome = Literal["done", "incomplete", "limit_tool_calls", "limit_time", "limit_context", "truncated", "invalid_answer",
+                  "inference_error", "cancelled"]
 
 
 class Evidence(BaseModel):
