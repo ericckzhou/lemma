@@ -290,7 +290,9 @@ class _Run:
             # withheld tool result must not make a line eligible for citation.
             seen = {name: lines.copy() for name, lines in self.ws.seen.items()}
             pending = [reply.message]
-            for call in reply.message.tool_calls:
+            overflowed = None
+            calls = reply.message.tool_calls
+            for i, call in enumerate(calls):
                 if self.stats.tool_calls >= self.limits.max_tool_calls:
                     # Every call gets a reply, and the request after it keeps the same tools, so the prompt prefix holds.
                     self.capped, self.not_run, out = True, self.not_run + 1, NOT_RUN
@@ -298,12 +300,21 @@ class _Run:
                     out = await anyio.to_thread.run_sync(self.use, call.name, call.arguments)
                 self.deadline.check()
                 pending.append(Message("tool", out, tool_call_id=call.id))
-            if self.capped:
+                if i + 1 < len(calls) and not prompt.verified_bound:
+                    # The prompt only grows with more results: once this partial turn leaves no report room,
+                    # the whole turn would not either, so the remaining calls are not run (their output
+                    # would be withheld). Skipped when an exact counter is in use: the estimate is an upper bound.
+                    partial_prompt = self.calibrate(messages + pending, await anyio.to_thread.run_sync(
+                        self.llm.prepare, messages + pending, TOOLS))
+                    if self.context_window - partial_prompt.tokens < self.final_reserve + FINAL_MESSAGE_HEADROOM:
+                        overflowed = partial_prompt
+                        break
+            if self.capped and overflowed is None:
                 # One last request, under the same deadline and token limits as every other.
                 pending.append(Message("user", FINAL))
-            candidate = await self.prepare(messages + pending)
+            candidate = overflowed or await self.prepare(messages + pending)
             closing_headroom = 0 if self.capped else FINAL_MESSAGE_HEADROOM
-            if self.context_window - candidate.tokens < self.final_reserve + closing_headroom:
+            if overflowed is not None or self.context_window - candidate.tokens < self.final_reserve + closing_headroom:
                 self.ws.seen = seen
                 self.context_capped = True
                 await self.record({"event": "context", "category": "final_reserve", **self.context_metrics(candidate)})
