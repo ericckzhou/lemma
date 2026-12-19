@@ -45,6 +45,7 @@ class Completion:
     output_tokens: int | None = None
     cached_tokens: int | None = None
     reasoning_tokens: int | None = None
+    served_model: str | None = None  # the `model` the server named in its reply, if any
 
 
 @dataclass(frozen=True)
@@ -347,8 +348,10 @@ class OpenAICompatible:
                       if prompt_tokens is not None else None)
             reasoning = (_usage_count(details.get("completion_tokens_details"), "reasoning_tokens", completion_tokens)
                          if completion_tokens is not None else None)
+            served = d.get("model")
+            served = served if isinstance(served, str) and 0 < len(served) <= 200 else None
             return Completion(Message("assistant", raw.get("content") or "", calls, raw=raw), choice.get("finish_reason") == "length",
-                              prompt_tokens, completion_tokens, cached, reasoning)
+                              prompt_tokens, completion_tokens, cached, reasoning, served)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError) as exc:
             raise InferenceError("the model server sent a reply Lemma cannot read") from exc
 

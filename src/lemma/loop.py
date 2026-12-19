@@ -240,7 +240,7 @@ class _Run:
     async def end(self, report: Report, admitted: float) -> None:
         ended = time.monotonic()
         report.stats.seconds = round(ended - self.deadline.started, 1)
-        stats = report.stats.model_dump(exclude={"model"})
+        stats = report.stats.model_dump(exclude={"model", "served_models"})  # model ids stay out of metrics
         await self.record({"event": "end", "outcome": report.outcome, **stats,
                            "queue_seconds": round(admitted - self.deadline.started, 3),
                            "active_seconds": round(ended - admitted, 3), "verification_seconds": self.verification_seconds,
@@ -408,6 +408,9 @@ class _Run:
                 raise
             await self.record({"event": "inference", "seconds": time.monotonic() - began, "truncated": r.truncated,
                                **metrics, **self.account(prompt, max_tokens, r)})
+            served = getattr(r, "served_model", None)
+            if served and served not in self.stats.served_models:
+                self.stats.served_models.append(served)
             self.deadline.check()
             if (r.output_tokens or 0) > max_tokens:
                 raise Stopped("truncated", "the provider reported output beyond the requested token allowance")
