@@ -10,7 +10,7 @@ import anyio
 from . import evidence
 from .config import Limits
 from .deadline import Deadline, Stopped
-from .inference import Completion, ContextOverflow, Inference, InferenceError, InferenceTimeout, Message, Prompt, Tool, Unavailable
+from .inference import MESSAGE_FRAMING, Completion, ContextOverflow, Inference, InferenceError, InferenceTimeout, Message, Prompt, Tool, Unavailable
 from .schemas import Answer, Finding, Report, Stats
 from .workspace import Refused, ToolError, Workspace
 
@@ -54,6 +54,8 @@ FINAL_REPORT_TOKENS = 4096
 # Covers the short closing instruction in the fallback wire estimator. The
 # actual closing prompt is also checked by the same admission gate.
 FINAL_MESSAGE_HEADROOM = 256
+# Added to a calibrated prompt estimate for template tokens around the new messages.
+CALIBRATION_HEADROOM = 64
 
 
 def new_report(model: str) -> Report:
@@ -164,6 +166,8 @@ class _Run:
         self.capped, self.not_run = False, 0
         self.context_capped = False
         self.provider_window = self.provider_output = None
+        # (messages asked, the reply, provider input tokens, provider output tokens) of the last reply.
+        self.anchor: tuple[tuple[Message, ...], Message, int, int] | None = None
 
     async def discover_capacity(self) -> None:
         discover = getattr(self.llm, "discover_capacity", None)
@@ -188,7 +192,9 @@ class _Run:
                    "configured_context_window": self.llm.context_window,
                    "effective_context_window": self.context_window, "reserved_final_tokens": self.final_reserve}
         if prompt is not None:
-            metrics.update(prompt_tokens=prompt.tokens, prompt_source="verified" if prompt.verified_bound else "estimated",
+            source = ("verified" if prompt.verified_bound else "calibrated" if getattr(prompt, "calibrated", False)
+                      else "estimated")
+            metrics.update(prompt_tokens=prompt.tokens, prompt_source=source,
                            estimated_prompt_tokens=getattr(prompt, "estimated_tokens", None))
         return metrics
 
@@ -196,6 +202,7 @@ class _Run:
         self.deadline.check()
         try:
             prompt = await anyio.to_thread.run_sync(self.llm.prepare, messages, TOOLS)
+            prompt = self.calibrate(messages, prompt)
             measure = getattr(self.llm, "measure", None)
             if measure is not None:
                 prompt = await measure(prompt, self.deadline)
@@ -203,6 +210,26 @@ class _Run:
             raise Stopped("inference_error", str(exc)) from exc
         self.deadline.check()
         return prompt
+
+    def calibrate(self, messages: list[Message], prompt: Prompt) -> Prompt:
+        """Bound the prompt by the provider's own count for the prefix it already saw, plus a wire estimate of
+        what was appended. The byte estimate overcounts typical text several times; anchoring keeps that
+        overcount to the newest messages. Never above the plain estimate; unchanged without reported usage."""
+        estimate = getattr(self.llm, "estimate_messages", None)
+        if self.anchor is None or estimate is None or prompt.verified_bound:
+            return prompt
+        prefix, reply, input_tokens, output_tokens = self.anchor
+        if len(messages) < len(prefix) or any(a is not b for a, b in zip(prefix, messages)):
+            return prompt
+        rest = messages[len(prefix):]
+        tokens = input_tokens + CALIBRATION_HEADROOM
+        if rest and rest[0] is reply:  # the reply as sent back costs at most what the provider generated
+            tokens += output_tokens + MESSAGE_FRAMING
+            rest = rest[1:]
+        tokens += estimate(rest)
+        if tokens >= prompt.tokens:
+            return prompt
+        return Prompt(prompt.body, tokens, estimated_tokens=prompt.estimated_tokens, calibrated=True)
 
     def write(self, event: dict) -> None:
         self.log({"run_id": self.run_id, **event})
@@ -249,6 +276,8 @@ class _Run:
         prompt = await self.prepare(messages)
         while True:
             reply = await self.ask(prompt)
+            if reply.input_tokens is not None and reply.output_tokens is not None:
+                self.anchor = (tuple(messages), reply.message, reply.input_tokens, reply.output_tokens)
             if reply.truncated:
                 raise Stopped("truncated", "the model's reply was cut off at max_output_tokens or the end of its context")
             if not reply.message.tool_calls:

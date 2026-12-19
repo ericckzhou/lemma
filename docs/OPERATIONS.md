@@ -144,6 +144,12 @@ result returned from that final turn is checked as usual and marked
   the same Chat Completions request, Lemma uses that result. Otherwise it
   estimates from serialized UTF-8 bytes plus framing headroom. Strata's
   Anthropic token counter measures a different request format.
+  After a reply that reports both prompt and completion tokens, the next
+  estimate starts from those provider counts for the conversation so far
+  and byte-estimates only the messages added since (`prompt_source`
+  `calibrated` in the metrics). The byte estimate alone overcounts typical
+  text several times; it remains the fallback when usage is not reported,
+  and a calibrated estimate is never larger than it.
 - **Final report reserve.** Before appending a tool turn, Lemma checks that
   the new prompt still leaves room for up to 4,096 report tokens, bounded
   by the applicable output limits. If the tool turn would consume that

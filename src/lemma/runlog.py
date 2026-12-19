@@ -20,7 +20,7 @@ _CHOICES = {
     "name": {"Read", "Grep", "Glob", "unknown"},
     "category": {"failed", "refused", "timeout", "overflow", "unavailable", "cancelled",
                  "final_reserve", "no_room", "rejected"},
-    "prompt_source": {"estimated", "verified"},
+    "prompt_source": {"estimated", "calibrated", "verified"},
 }
 _NUMBERS = {
     "max_questions", "question_count", "seconds", "queue_seconds", "active_seconds", "verification_seconds",
