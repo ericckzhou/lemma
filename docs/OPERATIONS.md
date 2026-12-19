@@ -72,6 +72,10 @@ that remains in the prompt. Lemma reopens the authorized file and compares
 its full digest before reusing any lines. Earlier messages stay intact for
 prefix caching.
 
+`stats.model` is the configured model name; `stats.served_models` lists the
+model ids the server named in its replies (empty when it named none), so a
+caller can compare what answered with what was configured.
+
 `references_valid` requires a usable entry for every question and valid
 references wherever present. An `answered` finding needs evidence and an
 `insufficient` finding may have none. Interpret the flag alongside

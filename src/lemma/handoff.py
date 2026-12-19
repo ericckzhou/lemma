@@ -12,7 +12,8 @@ answer is correct. The answer text is never inspected.
 from typing import Any
 
 # A run that hit the tool-call limit still verifies the findings it returns; the capped outcome stays in provenance.
-ACCEPTED_OUTCOMES = frozenset({"done", "limit_tool_calls"})
+# An `incomplete` run lists the questions it left open in `unanswered`; the others are complete answers.
+ACCEPTED_OUTCOMES = frozenset({"done", "limit_tool_calls", "incomplete"})
 
 
 def project(report: Any, question: int = 1) -> dict:
@@ -57,6 +58,8 @@ def project(report: Any, question: int = 1) -> dict:
         reasons.append("Lemma reported insufficient evidence")
     elif report["outcome"] not in ACCEPTED_OUTCOMES:
         reasons.append(f"the run ended with outcome {report['outcome']}")
+    elif not isinstance(report.get("unanswered"), list) or question in report["unanswered"]:
+        reasons.append(f"Lemma left question {question} incomplete")
     elif not evidence:
         out["status"] = "invalid_citations"
         reasons.append("answered without evidence")

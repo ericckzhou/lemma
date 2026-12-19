@@ -111,3 +111,13 @@ def _break(path, value):
 def test_malformed_input_is_insufficient_not_an_error(damage):
     p = project(damage(report(cite(3))))
     assert p["status"] == "insufficient" and p["reasons"] and final_answer(p)["status"] == "insufficient"
+
+
+def test_incomplete_run_hands_on_only_the_questions_it_completed():
+    from lemma.handoff import project
+    cited = [{"file": "a.py", "line": 1, "quote": "x", "valid": True, "problem": None}]
+    report = {"outcome": "incomplete", "unanswered": [2], "warnings": [], "stats": {"model": "m"},
+              "findings": [{"question": q, "status": "answered", "answer": f"a{q}", "evidence": cited} for q in (1, 2)]}
+    assert project(report, 1)["status"] == "answered"
+    second = project(report, 2)
+    assert second["status"] == "insufficient" and second["reasons"] == ["Lemma left question 2 incomplete"]
