@@ -411,6 +411,24 @@ def test_search_clipping_reserves_marker_and_ledger_matches_rendered_hits(ws, re
     assert "results omitted" in ws.search_warnings()[0]
 
 
+def test_search_character_cap_preserves_coverage_with_no_visible_hits(ws, repo, monkeypatch):
+    (repo / "large.txt").write_text("match " + "x" * 490 + "\n")
+    ws.max_chars = 500
+    grep = ws.grep("match", path="large.txt")
+    assert grep.startswith("(INCOMPLETE:") and len(grep) <= 500
+    assert "large.txt" not in ws.seen
+
+    path = "folder/" * 80 + "large.txt"
+    monkeypatch.setattr(ws, "files", lambda base, coverage, check: iter([path]))
+    glob = ws.glob("**/*.txt")
+    assert glob.startswith("(INCOMPLETE:") and len(glob) <= 500
+    assert path not in glob
+    assert ws.search_warnings() == [
+        f"{tool}: INCOMPLETE: 1 results omitted by the character limit; 1 match or character limits reached."
+        for tool in ("Glob", "Grep")
+    ]
+
+
 def test_grep_timeout_preserves_matches_already_found(ws, repo, monkeypatch):
     (repo / "pair.txt").write_text("first\nsecond\n")
     original = workspace.regex.compile

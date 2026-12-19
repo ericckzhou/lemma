@@ -124,8 +124,11 @@ result returned from that final turn is checked as usual and marked
 - **Aggregate input.** Optional `limits.max_total_input_tokens` requires a
   verified prompt-token bound. Setting it with either shipped adapter
   prevents inference dispatch because both adapters estimate prompt size.
-- **Tool output.** `limits.max_tool_chars` governs rendering and clipping,
-  with scope and truncation notices. It is separate from the file-size,
+- **Tool output.** `limits.max_tool_chars` caps the complete text of each
+  model-visible tool reply, including footers, scope and truncation notices,
+  and errors. The limit counts characters, independent of UTF-8 byte length.
+  Grep and Glob retain coverage warnings in the report even if no matches
+  fit in the tool reply. The character cap is separate from file-size,
   line-length and Grep limits in [`workspace.py`](../src/lemma/workspace.py).
 
 The values in the example config are starting points. The

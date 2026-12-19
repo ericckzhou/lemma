@@ -281,44 +281,46 @@ class Workspace:
                 if coverage.summary()]
 
     def _search_result(self, tool: str, lines: list[str], empty: str, coverage: _Coverage) -> tuple[str, int]:
-        size = sum(len(line) + 1 for line in lines) - bool(lines)
-        if size > self.max_chars or (coverage.summary() and size + len(coverage.summary()) + 3 > self.max_chars):
+        marker = coverage.summary()
+        kept = self._fit_lines(lines, self.max_chars - (len(marker) + 3 if marker else 0))
+        if kept < len(lines):
             coverage.caps += 1
             # Reserve space for the largest possible marker before deciding which lines are visible.
             coverage.hidden = len(lines)
-            room = self.max_chars - len(coverage.summary()) - 3
-            size = 0
-            kept = 0
-            for line in lines:
-                self._check()
-                if size + len(line) + bool(kept) > room:
-                    break
-                size += len(line) + bool(kept)
-                kept += 1
+            kept = self._fit_lines(lines, self.max_chars - len(coverage.summary()) - 3)
             coverage.hidden = len(lines) - kept
-        else:
-            kept = len(lines)
         self._record_search(tool, coverage)
         body = "\n".join(lines[:kept]) if lines else empty
         marker = coverage.summary()
         if marker:
-            if not body:
-                return f"({marker})", kept
-            return f"{body}\n({marker})", kept
-        return body, kept
-
+            if body and len(body) + len(marker) + 3 <= self.max_chars:
+                return f"{body}\n({marker})", kept
+            body = f"({marker})"
+        return (body if len(body) <= self.max_chars else "(INCOMPLETE)"[:self.max_chars]), kept
 
     # ---- the tools. Anything left out of a result is said in the result: a silent cut reads as proof of absence.
 
-    def _clip(self, lines: list[str], note: str = "") -> tuple[str, int]:
-        """The result text, and how many of `lines` it holds."""
+    def _fit_lines(self, lines: list[str], room: int) -> int:
         size = 0
         for i, line in enumerate(lines):
             self._check()
-            size += len(line) + 1
-            if size > self.max_chars:
-                return "\n".join(lines[:i]) + f"\n(INCOMPLETE: {len(lines) - i} more lines not shown. Narrow the request.)" + note, i
-        return "\n".join(lines) + note, len(lines)
+            size += len(line) + bool(i)
+            if size > room:
+                return i
+        return len(lines)
+
+    def _clip(self, lines: list[str], note: str) -> tuple[str, int]:
+        kept = self._fit_lines(lines, self.max_chars - len(note) - 1)
+        if kept == len(lines):
+            return "\n".join([*lines, note]), kept
+        # Reserve the widest omission count, then report the actual count.
+        notice = f"(INCOMPLETE: {len(lines)} more lines not shown. Narrow the request.)"
+        kept = self._fit_lines(lines, self.max_chars - len(notice) - len(note) - 2)
+        notice = f"(INCOMPLETE: {len(lines) - kept} more lines not shown. Narrow the request.)"
+        result = "\n".join([*lines[:kept], notice, note])
+        if len(result) > self.max_chars:
+            return "(INCOMPLETE)"[:self.max_chars], 0
+        return result, kept
 
     def read(self, path: str, offset: int = 1, limit: int = 2000) -> str:
         name, raw = self._read_bytes(path)
@@ -330,7 +332,7 @@ class Workspace:
             return f"(no lines here; the file has {len(lines)})"
         whole = len(shown) == len(lines)
         size = f"The file has {len(lines)} line{'s' if len(lines) != 1 else ''}."
-        out, kept = self._clip(shown, f"\n({size})" if whole else f"\n(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
+        out, kept = self._clip(shown, f"({size})" if whole else f"(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
         self._saw(name, hashlib.sha256(raw).hexdigest(), [(n, lines[n - 1]) for n in range(start, start + kept)])
         return out
 

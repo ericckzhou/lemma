@@ -96,9 +96,11 @@ multiple agents, automatic summarization, fine-tuning or any other change to the
 
 ### Enforce the full tool-result character budget · Low
 
-- **Evidence.** [Read's renderer](../src/lemma/workspace.py#L313-L335) counts
+**Status:** Implemented. See [tool output limits](OPERATIONS.md#deadlines-admission-and-budgets).
+
+- **Evidence.** [Read's previous renderer](../src/lemma/workspace.py) counted
   source lines before adding a footer and, when clipped, an incomplete-result
-  notice. Those additions can take the assembled result over
+  notice. Those additions could take the assembled result over
   `limits.max_tool_chars`.
 - **Proposed remediation.** Reserve space for separators, footers and coverage
   notices before retaining complete lines. Apply the same final character

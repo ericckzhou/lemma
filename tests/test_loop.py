@@ -11,6 +11,7 @@ from lemma.inference import Completion, ContextOverflow, InferenceError, Inferen
 from lemma import loop
 from lemma.loop import investigate
 from lemma.runlog import RunLog
+from lemma.workspace import ToolError
 
 READ = [("Read", {"path": "src/app.py"})]
 
@@ -96,6 +97,20 @@ def test_bad_tool_calls_come_back_as_errors(ws):
     assert len(errors) == len(bad) - 1 and all(o.startswith("Error") for o in errors)
     assert match.startswith("src/app.py:3")
     assert r.stats.refused_calls == 1 and r.outcome == "done"
+
+
+def test_model_visible_tool_errors_follow_character_budget(ws, monkeypatch):
+    def fail():
+        raise ToolError("é" * 600)
+
+    for tool in ("read", "grep", "glob"):
+        monkeypatch.setattr(ws, tool, fail)
+    calls = [(tool, {}) for tool in ("Read", "Grep", "Glob", "x" * 600)]
+    r, model = run(ws, calls, answer(finding(status="insufficient", evidence=[])), max_tool_chars=500)
+    errors = [m.content for m in model.seen[1] if m.role == "tool"]
+    assert r.outcome == "done" and len(errors) == 4
+    assert all(len(reply) == 500 and reply.startswith("Error: ") and reply.endswith("…") for reply in errors)
+    assert not ws.seen
 
 
 def test_tool_call_limit_holds_within_one_turn(ws):
