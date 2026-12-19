@@ -142,8 +142,9 @@ result returned from that final turn is checked as usual and marked
 `limit_tool_calls`.
 
 - **Context and per-turn generation.** Lemma uses the smallest of the
-  investigation budget, the optional configured context cap, and any
-  advertised provider capacity. It limits generation by the available
+  optional `limits.context_budget`, the optional configured context cap, and
+  any advertised provider capacity; when none of them is known it uses
+  100,000 tokens. An unset budget no longer caps an advertised larger window. It limits generation by the available
   context and by the applicable output limits. When a counter can measure
   the same Chat Completions request, Lemma uses that result. Otherwise it
   estimates from serialized UTF-8 bytes plus framing headroom. Strata's

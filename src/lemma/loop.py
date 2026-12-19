@@ -8,7 +8,7 @@ from uuid import uuid4
 import anyio
 
 from . import evidence
-from .config import Limits
+from .config import DEFAULT_CONTEXT_BUDGET, Limits
 from .deadline import Deadline, Stopped
 from .inference import MESSAGE_FRAMING, Completion, ContextOverflow, Inference, InferenceError, InferenceTimeout, Message, Prompt, Tool, Unavailable
 from .schemas import Answer, Finding, Report, Stats
@@ -348,8 +348,8 @@ class _Run:
 
     @property
     def context_window(self) -> int:
-        budget = self.limits.context_budget
-        return min(budget, self.llm.context_window or budget, self.provider_window or budget)
+        known = [n for n in (self.limits.context_budget, self.llm.context_window, self.provider_window) if n]
+        return min(known) if known else DEFAULT_CONTEXT_BUDGET
 
     def account(self, prompt: Prompt, max_tokens: int, reply: Completion | None) -> dict:
         inp = reply.input_tokens if reply is not None else None
