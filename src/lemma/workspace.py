@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 
 import regex
@@ -20,6 +21,7 @@ MAX_LINE = 500  # characters of one line shown to the model
 MAX_MATCHES = 250
 GREP_SECONDS = 10.0
 _READ_CHUNK = 65536
+SeenLines = dict[str, dict[int, tuple[str, str]]]
 
 
 class ToolError(Exception):
@@ -74,8 +76,10 @@ class Workspace:
         self.search_omissions = self.search_caps = 0
         self.search_coverage: dict[str, _Coverage] = {}
         self.files_read = self.bytes_read = 0
+        self.repeated_reads = self.overlapping_ranges = self.overlapping_lines = self.compacted_lines = 0
+        self._read_names: set[str] = set()
         # Lines this run showed in full, with the digest of the text they came from.
-        self.seen: dict[str, dict[int, tuple[str, str]]] = {}
+        self.seen: SeenLines = {}
         self.root = self._absolute(root)
         approved = []
         for path in settings.approved_roots:
@@ -309,31 +313,64 @@ class Workspace:
                 return i
         return len(lines)
 
-    def _clip(self, lines: list[str], note: str) -> tuple[str, int]:
+    def _clip(self, lines: list[str], note: str, counts: list[int]) -> tuple[str, int]:
         kept = self._fit_lines(lines, self.max_chars - len(note) - 1)
         if kept == len(lines):
             return "\n".join([*lines, note]), kept
         # Reserve the widest omission count, then report the actual count.
-        notice = f"(INCOMPLETE: {len(lines)} more lines not shown. Narrow the request.)"
+        notice = f"(INCOMPLETE: {sum(counts)} more lines not shown. Narrow the request.)"
         kept = self._fit_lines(lines, self.max_chars - len(notice) - len(note) - 2)
-        notice = f"(INCOMPLETE: {len(lines) - kept} more lines not shown. Narrow the request.)"
+        notice = f"(INCOMPLETE: {sum(counts[kept:])} more lines not shown. Narrow the request.)"
         result = "\n".join([*lines[:kept], notice, note])
         if len(result) > self.max_chars:
             return "(INCOMPLETE)"[:self.max_chars], 0
         return result, kept
 
     def read(self, path: str, offset: int = 1, limit: int = 2000) -> str:
+        return self.read_with_history({}, path, offset, limit)
+
+    def read_with_history(self, prior_evidence: SeenLines, /, path: str, offset: int = 1, limit: int = 2000) -> str:
+        """Read current bytes. Refer to identical lines only if the caller confirms they remain in the prompt."""
         name, raw = self._read_bytes(path)
+        self.repeated_reads += name in self._read_names
+        self._read_names.add(name)
         lines = raw.decode("utf-8", "replace").splitlines()
         start, count = max(int(offset), 1), max(int(limit), 1)
-        shown = [f"{n}\t{x[:MAX_LINE]}{' (line cut)' if len(x) > MAX_LINE else ''}"
-                 for n, x in enumerate(lines[start - 1:start - 1 + count], start)]
-        if not shown:
+        requested = lines[start - 1:start - 1 + count]
+        if not requested:
             return f"(no lines here; the file has {len(lines)})"
-        whole = len(shown) == len(lines)
+        digest = hashlib.sha256(raw).hexdigest()
+        previous = prior_evidence.get(name, {})
+
+        def already_shown(entry: tuple[int, str]) -> bool:
+            self._check()
+            n, line = entry
+            return previous.get(n) == (line, digest)
+
+        shown, counts, compacted = [], [], []
+        for overlap, group in groupby(enumerate(requested, start), already_shown):
+            entries = list(group)
+            rendered = [f"{n}\t{x[:MAX_LINE]}{' (line cut)' if len(x) > MAX_LINE else ''}" for n, x in entries]
+            if overlap:
+                self.overlapping_ranges += 1
+                self.overlapping_lines += len(entries)
+                first, last = entries[0][0], entries[-1][0]
+                span = f"Line {first}" if first == last else f"Lines {first} to {last}"
+                reference = f"({span} unchanged; see earlier tool output for this file.)"
+                if len(reference) < sum(map(len, rendered)) + len(rendered) - 1:
+                    shown.append(reference)
+                    counts.append(len(entries))
+                    compacted.append(len(entries))
+                    continue
+            shown.extend(rendered)
+            counts.extend([1] * len(entries))
+            compacted.extend([0] * len(entries))
+        whole = len(requested) == len(lines)
         size = f"The file has {len(lines)} line{'s' if len(lines) != 1 else ''}."
-        out, kept = self._clip(shown, f"({size})" if whole else f"(Lines {start} to {start + len(shown) - 1} of {len(lines)} requested.)")
-        self._saw(name, hashlib.sha256(raw).hexdigest(), [(n, lines[n - 1]) for n in range(start, start + kept)])
+        note = f"({size})" if whole else f"(Lines {start} to {start + len(requested) - 1} of {len(lines)} requested.)"
+        out, kept = self._clip(shown, note, counts)
+        self.compacted_lines += sum(compacted[:kept])
+        self._saw(name, digest, list(enumerate(requested[:sum(counts[:kept])], start)))
         return out
 
     def glob(self, pattern: str) -> str:
