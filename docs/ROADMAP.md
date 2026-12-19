@@ -80,9 +80,14 @@ multiple agents, automatic summarization, fine-tuning or any other change to the
 
 ### Bound inference response bodies · Medium
 
-- **Evidence.** [The HTTP adapter](../src/lemma/inference.py#L137-L164) reads the
-  full body before parsing it. The requested generation budget and deadline
-  leave the number of bytes retained by the client unbounded.
+**Status:** Implemented. See the [HTTP response limit](OPERATIONS.md#deadlines-admission-and-budgets).
+
+- **Evidence.** The HTTP adapter previously read the full body before parsing
+  it. The requested generation budget and deadline left the number of bytes
+  retained by the client unbounded.
+- **Replacement.** [The HTTP adapter](../src/lemma/inference.py) limits body
+  bytes during the read, rejects compressed bodies, and checks JSON depth,
+  container entries and total values before constructing the decoded object graph.
 - **Proposed remediation.** Enforce a response-byte ceiling while reading,
   across successful and error responses. Account for content encoding and
   keep response cleanup, timeout classification and post-dispatch accounting.
@@ -94,9 +99,11 @@ multiple agents, automatic summarization, fine-tuning or any other change to the
 
 ### Enforce the full tool-result character budget · Low
 
-- **Evidence.** [Read's renderer](../src/lemma/workspace.py#L313-L335) counts
+**Status:** Implemented. See [tool output limits](OPERATIONS.md#deadlines-admission-and-budgets).
+
+- **Evidence.** [Read's previous renderer](../src/lemma/workspace.py) counted
   source lines before adding a footer and, when clipped, an incomplete-result
-  notice. Those additions can take the assembled result over
+  notice. Those additions could take the assembled result over
   `limits.max_tool_chars`.
 - **Proposed remediation.** Reserve space for separators, footers and coverage
   notices before retaining complete lines. Apply the same final character

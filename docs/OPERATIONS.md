@@ -92,6 +92,31 @@ alone cannot establish when the inference engine releases its own slot.
 `limits.inference_retries` applies only to connection failures classified as
 pre-dispatch, within the original deadline.
 
+The HTTP adapter buffers at most 16 MiB of response body on successful and
+error responses. It stops consuming the body at the first chunk that would
+exceed the ceiling. It requests identity encoding and rejects other encodings.
+The default generation allowance of 16,000 tokens fits with roughly 1 KiB of
+wire representation per token. Even allocating 128 bytes per token across
+the default 100,000-token context uses about 12.2 MiB. That leaves room for
+the response envelope and unusually verbose reasoning or tool-call fields.
+These are sizing allowances, not guarantees about provider serialization.
+Larger configured generations or provider-specific fields can hit the same
+ceiling. Rejected bodies are closed and reported as post-dispatch inference
+errors, with the full requested output allowance charged if usage is unknown.
+For HTTP 400 and 413 responses, Lemma looks for adapter-specific context
+overflow messages in the first 500 decoded characters of the bounded body.
+
+Before decoding successful JSON responses into Python objects, Lemma scans
+the response text for structure. It accepts at most 32 nested arrays or
+objects, 4,096 entries in any one container, and 32,768 values across the
+response. The total counts the root and each array item or object member,
+including repeated members. Text in reasoning, content and tool arguments
+remains subject to the body-byte ceiling. Provider extensions with large
+structured metadata can hit these limits. The scanner counts structure and
+the standard decoder validates JSON syntax. The byte and structural limits
+bound the data accepted for decoding. Text conversion, decoder allocations
+and scheduling still affect memory use and execution time.
+
 `limits.max_questions` and `limits.max_tool_calls` bound the request and the
 tools it can run. If the model asks for calls beyond the cap, Lemma skips
 those calls and can make one final request for an answer from the material
@@ -112,8 +137,11 @@ result returned from that final turn is checked as usual and marked
 - **Aggregate input.** Optional `limits.max_total_input_tokens` requires a
   verified prompt-token bound. Setting it with either shipped adapter
   prevents inference dispatch because both adapters estimate prompt size.
-- **Tool output.** `limits.max_tool_chars` governs rendering and clipping,
-  with scope and truncation notices. It is separate from the file-size,
+- **Tool output.** `limits.max_tool_chars` caps the complete text of each
+  model-visible tool reply, including footers, scope and truncation notices,
+  and errors. The limit counts characters, independent of UTF-8 byte length.
+  Grep and Glob retain coverage warnings in the report even if no matches
+  fit in the tool reply. The character cap is separate from file-size,
   line-length and Grep limits in [`workspace.py`](../src/lemma/workspace.py).
 
 The values in the example config are starting points. The

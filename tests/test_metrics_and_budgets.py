@@ -146,6 +146,40 @@ def test_ambiguous_failure_charges_allowance_without_retry(ws):
     assert failure["output_charged"] == 20 and not failure["output_reported"]
 
 
+@pytest.mark.parametrize("failure_mode", ["bytes", "disconnect", "structure"])
+def test_rejected_http_body_charges_allowance_without_retry(ws, monkeypatch, failure_mode):
+    from lemma import inference
+
+    monkeypatch.setattr(inference, "MAX_RESPONSE_BYTES", 32)
+    monkeypatch.setattr(inference, "MAX_JSON_DEPTH", 2)
+    events = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if failure_mode == "structure":
+                yield b"[[[]]]"
+                return
+            yield b" " * 32
+            if failure_mode == "disconnect":
+                raise httpx.ConnectError("body connection failed")
+            yield b" "
+
+    async def check():
+        adapter = OpenAICompatible(InferenceSettings(model="m"),
+                                   httpx.MockTransport(lambda _: httpx.Response(200, stream=Body())))
+        try:
+            return await investigate(["question"], ws, adapter, Limits(max_total_output_tokens=20, inference_retries=1),
+                                     events.append)
+        finally:
+            await adapter.aclose()
+
+    report = anyio.run(check)
+    failure = next(event for event in events if event["event"] == "inference_error")
+    assert report.outcome == "inference_error" and report.stats.requests == 1
+    assert report.stats.retries == 0 and report.warnings
+    assert failure["output_charged"] == 20 and not failure["output_reported"]
+
+
 def test_default_metrics_never_log_content(ws, repo, tmp_path, caplog, capsys):
     marker = "PRIVATE_MARKER_ONLY"
     ws.root = tmp_path / marker

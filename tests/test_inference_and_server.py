@@ -7,7 +7,7 @@ import pytest
 from conftest import FakeModel, answer, finding
 from mcp.shared.memory import create_connected_server_and_client_session as connect
 
-from lemma import config, server
+from lemma import config, inference, server
 from lemma.config import InferenceSettings
 from lemma.deadline import Deadline
 from lemma.inference import ContextOverflow, InferenceError, InferenceTimeout, Message, OpenAICompatible, Tool, Unavailable
@@ -52,6 +52,81 @@ def test_truncated_reply():
     assert ask(reply(choices=[{"message": {"content": "x"}, "finish_reason": "length"}])).truncated
 
 
+@pytest.mark.parametrize("headers,extra,status,reads,error", [
+    ({}, b"", 200, 2, None),
+    ({}, b" ", 503, 3, "exceeded the byte limit"),
+    ({"Content-Length": "1"}, b" ", 200, 3, "exceeded the byte limit"),
+    ({"Content-Length": "1024"}, b"", 200, 0, "exceeded the byte limit"),
+    ({"Content-Encoding": "gzip"}, b"", 200, 0, "unsupported response encoding"),
+])
+def test_inference_response_body_limit(monkeypatch, headers, extra, status, reads, error):
+    body = json.dumps({"choices": [{"message": {"content": "ok", "reasoning": "思考"}}]}).encode()
+    monkeypatch.setattr(inference, "MAX_RESPONSE_BYTES", len(body))
+    chunks_read = []
+    closed = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in (body[:10], body[10:], extra):
+                if chunk:
+                    chunks_read.append(chunk)
+                    yield chunk
+
+        async def aclose(self):
+            closed.append(True)
+
+    def handler(request):
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(status, headers=headers, stream=Body())
+
+    if error:
+        with pytest.raises(InferenceError, match=error) as exc:
+            ask(handler)
+        assert not exc.value.retryable
+    else:
+        assert ask(handler).message.raw["reasoning"] == "思考"
+    assert len(chunks_read) == reads
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("limit,threshold,at_limit,over_limit,error", [
+    ("MAX_JSON_DEPTH", 3, '{"x":[{}]}', '{"x":[[{}]]}', "nesting"),
+    ("MAX_JSON_CONTAINER_ENTRIES", 2, '{"a":1,"b":2}', '{"a":1,"b":2,"c":3}', "container entry"),
+    ("MAX_JSON_CONTAINER_ENTRIES", 2, '[{}, []]', '[{}, [], null]', "container entry"),
+    ("MAX_JSON_VALUES", 5, '{"a":[1,2],"b":{}}', '{"a":[1,2],"b":{"c":3}}', "value"),
+])
+def test_json_structure_exact_limits(monkeypatch, limit, threshold, at_limit, over_limit, error):
+    monkeypatch.setattr(inference, limit, threshold)
+    inference._check_json_structure(at_limit)
+    with pytest.raises(InferenceError, match=error):
+        inference._check_json_structure(over_limit)
+
+
+def test_json_structure_limit_precedes_standard_decoder(monkeypatch):
+    monkeypatch.setattr(inference, "MAX_JSON_DEPTH", 2)
+
+    def must_not_decode(*args, **kwargs):
+        pytest.fail("a response beyond the structure limit reached json.loads")
+
+    monkeypatch.setattr(inference.json, "loads", must_not_decode)
+    with pytest.raises(InferenceError, match="nesting limit"):
+        ask(lambda _: httpx.Response(200, content=b"[[[]]]"))
+
+
+def test_json_structure_ignores_punctuation_inside_provider_strings():
+    text = 'Reasoning: {"quoted": "[{},]"}, backslash \\ and 😶'
+    call = {"id": "c1", "function": {"name": "Read", "arguments": '{"path":"src/app.py"}'}}
+    body = json.dumps({
+        "choices": [{"message": {"reasoning_content": text, "tool_calls": [call]}}],
+        "usage": {"prompt_tokens": 15, "completion_tokens": 12,
+                  "completion_tokens_details": {"reasoning_tokens": 9}},
+    }, ensure_ascii=False).encode("utf-16")
+    result = ask(lambda _: httpx.Response(200, content=body))
+    assert result.message.raw["reasoning_content"] == text
+    assert result.message.tool_calls[0].arguments == call["function"]["arguments"]
+    assert (result.input_tokens, result.output_tokens, result.reasoning_tokens) == (15, 12, 9)
+
+
 @pytest.mark.parametrize("handler,error,retryable", [
     (reply(400, error="prompt is too long: 140000 tokens > 130000 maximum"), ContextOverflow, False),
     (reply(400, error="unknown model"), InferenceError, False),
@@ -75,6 +150,20 @@ def test_overflow_policy_uses_configured_adapter(adapter, detail, error):
     settings = InferenceSettings(model="qwen4-test", adapter=adapter)
     with pytest.raises(error) as exc:
         ask(reply(413, error=detail), settings)
+    assert type(exc.value) is error
+
+
+@pytest.mark.parametrize("encoding,prefix,error", [
+    ("utf-8", 497, ContextOverflow),
+    ("utf-16", 497, ContextOverflow),
+    ("utf-8", 501, InferenceError),
+])
+def test_context_overflow_inspects_500_decoded_characters(encoding, prefix, error):
+    marker = "prompt is too long"
+    text = "€" * (prefix - len(marker)) + marker
+    with pytest.raises(error) as exc:
+        ask(lambda _: httpx.Response(413, headers={"Content-Type": f"text/plain; charset={encoding}"},
+                                    content=text.encode(encoding)))
     assert type(exc.value) is error
 
 

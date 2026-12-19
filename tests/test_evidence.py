@@ -47,6 +47,24 @@ def test_lines_left_out_of_a_cut_read_are_not_seen(repo, ws):
     assert "not shown" in cite(ws, last + 1, file="big.txt").problem
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_read_footer_counts_at_unicode_character_boundary(repo, ws, partial):
+    file = "unicode.txt"
+    footer = "(Lines 1 to 1 of 2 requested.)" if partial else "(The file has 1 line.)"
+    line = "é" * (500 - len(footer) - len("1\t\n"))
+    args = {"limit": 1} if partial else {}
+
+    (repo / file).write_text(line + "é\n" + ("second\n" if partial else ""), encoding="utf-8")
+    ws.max_chars = 500
+    result = ws.read(file, **args)
+    assert len(result) <= 500 and "1 more lines not shown" in result
+    assert result.endswith(footer) and not cite(ws, 1, file=file).valid
+
+    (repo / file).write_text(line + "\n" + ("second\n" if partial else ""), encoding="utf-8")
+    assert ws.read(file, **args) == f"1\t{line}\n{footer}"
+    assert cite(ws, 1, file=file).quote == line
+
+
 def test_a_line_shown_cut_is_not_seen(repo, ws):
     (repo / "long.py").write_text("short\n" + "x" * 600 + "\n")
     assert "(line cut)" in ws.read("long.py")

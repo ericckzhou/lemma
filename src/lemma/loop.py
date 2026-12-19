@@ -269,6 +269,8 @@ class _Run:
             self.stats.refused_calls += 1
         except (ToolError, ValueError, TypeError, AttributeError, OSError) as exc:  # bad arguments are the model's to fix
             out, error = f"Error: {exc}", "failed"
+        if error and len(out) > self.limits.max_tool_chars:
+            out = out[:self.limits.max_tool_chars - 1] + "…"
         self.deadline.check()
         self.write({"event": "tool", "name": name if method is not None else "unknown", "chars": len(out), "category": error,
                     "seconds": time.monotonic() - began, "files_read": self.ws.files_read - files_before,
