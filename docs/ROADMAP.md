@@ -80,6 +80,8 @@ multiple agents, automatic summarization, fine-tuning or any other change to the
 
 ### Bound inference response bodies · Medium
 
+**Status:** Implemented. See the [HTTP response limit](OPERATIONS.md#deadlines-admission-and-budgets).
+
 - **Evidence.** [The HTTP adapter](../src/lemma/inference.py#L137-L164) reads the
   full body before parsing it. The requested generation budget and deadline
   leave the number of bytes retained by the client unbounded.

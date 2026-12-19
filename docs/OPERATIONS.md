@@ -92,6 +92,18 @@ alone cannot establish when the inference engine releases its own slot.
 `limits.inference_retries` applies only to connection failures classified as
 pre-dispatch, within the original deadline.
 
+The HTTP adapter buffers at most 16 MiB of response body on successful and
+error responses. It stops consuming the body at the first chunk that would
+exceed the ceiling. It requests identity encoding and rejects other encodings.
+The default generation allowance of 16,000 tokens fits with roughly 1 KiB of
+wire representation per token. Even allocating 128 bytes per token across
+the default 100,000-token context uses about 12.2 MiB. That leaves room for
+the response envelope and unusually verbose reasoning or tool-call fields.
+These are sizing allowances, not guarantees about provider serialization.
+Larger configured generations or provider-specific fields can hit the same
+ceiling. Rejected bodies are closed and reported as post-dispatch inference
+errors, with the full requested output allowance charged if usage is unknown.
+
 `limits.max_questions` and `limits.max_tool_calls` bound the request and the
 tools it can run. If the model asks for calls beyond the cap, Lemma skips
 those calls and can make one final request for an answer from the material

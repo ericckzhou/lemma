@@ -7,7 +7,7 @@ import pytest
 from conftest import FakeModel, answer, finding
 from mcp.shared.memory import create_connected_server_and_client_session as connect
 
-from lemma import config, server
+from lemma import config, inference, server
 from lemma.config import InferenceSettings
 from lemma.deadline import Deadline
 from lemma.inference import ContextOverflow, InferenceError, InferenceTimeout, Message, OpenAICompatible, Tool, Unavailable
@@ -50,6 +50,43 @@ def test_request_and_reply():
 
 def test_truncated_reply():
     assert ask(reply(choices=[{"message": {"content": "x"}, "finish_reason": "length"}])).truncated
+
+
+@pytest.mark.parametrize("headers,extra,status,reads,error", [
+    ({}, b"", 200, 2, None),
+    ({}, b" ", 503, 3, "exceeded the byte limit"),
+    ({"Content-Length": "1"}, b" ", 200, 3, "exceeded the byte limit"),
+    ({"Content-Length": "1024"}, b"", 200, 0, "exceeded the byte limit"),
+    ({"Content-Encoding": "gzip"}, b"", 200, 0, "unsupported response encoding"),
+])
+def test_inference_response_body_limit(monkeypatch, headers, extra, status, reads, error):
+    body = json.dumps({"choices": [{"message": {"content": "ok", "reasoning": "思考"}}]}).encode()
+    monkeypatch.setattr(inference, "MAX_RESPONSE_BYTES", len(body))
+    chunks_read = []
+    closed = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in (body[:10], body[10:], extra):
+                if chunk:
+                    chunks_read.append(chunk)
+                    yield chunk
+
+        async def aclose(self):
+            closed.append(True)
+
+    def handler(request):
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(status, headers=headers, stream=Body())
+
+    if error:
+        with pytest.raises(InferenceError, match=error) as exc:
+            ask(handler)
+        assert not exc.value.retryable
+    else:
+        assert ask(handler).message.raw["reasoning"] == "思考"
+    assert len(chunks_read) == reads
+    assert closed == [True]
 
 
 @pytest.mark.parametrize("handler,error,retryable", [
