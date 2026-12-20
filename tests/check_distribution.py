@@ -6,8 +6,15 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LICENSE_FILES = ["LICENSE","THIRD_PARTY_NOTICES.md"]
-SOURCE_FILES = {".gitignore", "pyproject.toml", "README.md", "PKG-INFO", *LICENSE_FILES}
+LICENSE_FILES = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+README_TARGETS = {
+    "README.md",
+    "lemma.example.toml",
+    "docs/BENCHMARKS.md",
+    "docs/OPERATIONS.md",
+    "docs/dev-notes/INDEX.md",
+}
+SOURCE_FILES = {".gitignore", "pyproject.toml", "PKG-INFO", *README_TARGETS, *LICENSE_FILES}
 
 
 def require(condition, message):
@@ -55,13 +62,18 @@ def check_sdist(path):
         )
         root = metadata_path.removesuffix("PKG-INFO")
         require(
+            all(member.isfile() and member.name.startswith(root) for member in files),
+            "source distribution contains a file outside the package root",
+        )
+        relative_paths = {member.name.removeprefix(root) for member in files}
+        missing = README_TARGETS - relative_paths
+        require(not missing, f"source distribution is missing README files: {sorted(missing)}")
+        require(
             all(
-                member.isfile() and member.name.startswith(root)
-                and (
-                    member.name.removeprefix(root) in SOURCE_FILES
-                    or (member.name.startswith(f"{root}src/lemma/") and member.name.endswith(".py"))
-                )
-                for member in files
+                name in SOURCE_FILES
+                or (name.startswith("src/lemma/") and name.endswith(".py"))
+                or (name.startswith("docs/") and name.endswith(".md"))
+                for name in relative_paths
             ),
             "source distribution contains files outside the source allowlist",
         )
