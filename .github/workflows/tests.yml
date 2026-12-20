@@ -45,3 +45,7 @@ jobs:
           uv sync --locked --group dev --python 3.13
       - name: Offline tests
         run: uv run --locked pytest -q -rs
+      - name: Verify source and wheel distributions
+        run: |
+          uv build --out-dir dist
+          python tests/check_distribution.py dist
