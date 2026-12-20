@@ -54,6 +54,9 @@ class Stats(BaseModel):
     peak_context: int = 0  # largest single prompt, in tokens
     input_tokens: int = 0  # all prompts added up
     output_tokens: int = 0
+    lemma_git_sha: str | None = None
+    effective_context_window: int | None = None
+    rejected_prompt_estimate: int | None = None  # raw estimate of the latest locally withheld prompt
 
 
 class Report(BaseModel):

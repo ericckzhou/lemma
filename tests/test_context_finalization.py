@@ -45,6 +45,8 @@ def test_large_tool_batch_preserves_report_room_and_citation_visibility(ws, repo
     rejection = next(event for event in events if event["event"] == "context")
     assert rejection["category"] == "final_reserve"
     assert rejection["prompt_tokens"] + rejection["reserved_final_tokens"] > 9000
+    assert report.stats.effective_context_window == rejection["effective_context_window"] == 9000
+    assert report.stats.rejected_prompt_estimate == rejection["estimated_prompt_tokens"]
     assert report.stats.requests == 3
 
 
@@ -58,7 +60,10 @@ def test_context_discovery_and_diagnostics_are_distinct(ws, tmp_path):
     secret = "PRIVATE-Q-72fd"
     log = RunLog(tmp_path / "metrics")
     model = Discovered(answer(finding(status="insufficient", evidence=[])))
-    assert run(ws, model, questions=(secret,), context_budget=11000, log=log).outcome == "done"
+    report = run(ws, model, questions=(secret,), context_budget=11000, log=log)
+    assert report.outcome == "done"
+    assert report.stats.effective_context_window == 10000
+    assert report.stats.rejected_prompt_estimate is None
     content = log.path.read_text(encoding="utf-8")
     assert secret not in content
     request = next(row for row in map(json.loads, content.splitlines()) if row["event"] == "inference")
@@ -102,6 +107,7 @@ def test_context_finalization_cannot_replace_a_valid_checkpoint_with_abstention(
     assert report.outcome == "limit_context" and not report.references_valid
     assert report.findings[0].status == "answered" and report.findings[0].coverage_gaps
     assert report.findings[0].evidence[0].valid
+    assert report.stats.rejected_prompt_estimate > report.stats.effective_context_window
 
 
 def test_final_answer_with_coverage_gaps_is_incomplete_even_with_valid_citations(ws):
@@ -125,3 +131,20 @@ def test_calls_after_an_overflowing_result_in_the_same_turn_are_not_run(ws, repo
     assert report.outcome == "limit_context"
     assert report.stats.tool_calls == 1  # README.md and src/app.py were never read
     assert "README.md" not in ws.seen and "big.txt" not in ws.seen
+
+
+def test_hard_context_rejection_records_unsent_estimate_without_prompt_content(ws, tmp_path):
+    log = RunLog(tmp_path / "metrics")
+    model = MeteredModel(answer(finding()))
+    marker = "PRIVATE-TEST-QUESTION"
+
+    report = run(ws, model, questions=(marker,), context_budget=100, log=log)
+
+    assert report.outcome == "limit_context" and report.stats.requests == 0 and not model.seen
+    content = log.path.read_text(encoding="utf-8")
+    assert marker not in content
+    _, rejection, end = map(json.loads, content.splitlines())
+    assert rejection["category"] == "rejected"
+    assert rejection["prompt_tokens"] == rejection["estimated_prompt_tokens"] > 100
+    assert end["effective_context_window"] == 100
+    assert end["rejected_prompt_estimate"] == report.stats.rejected_prompt_estimate == rejection["prompt_tokens"]

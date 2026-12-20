@@ -88,6 +88,7 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
     try:
         deadline.check()
         await run.discover_capacity()
+        report.stats.effective_context_window = run.context_window
         await run.record({"event": "start", "question_count": len(questions), "max_questions": limits.max_questions,
                           "effort": llm.reasoning_effort or "omitted", "effort_source": llm.effort_source,
                           **run.context_metrics()})
@@ -188,7 +189,8 @@ class _Run:
         return reserve
 
     def context_metrics(self, prompt: Prompt | None = None) -> dict:
-        metrics = {"context_budget": self.limits.context_budget, "provider_context_window": self.provider_window,
+        metrics = {"lemma_git_sha": self.stats.lemma_git_sha,
+                   "context_budget": self.limits.context_budget, "provider_context_window": self.provider_window,
                    "configured_context_window": self.llm.context_window,
                    "effective_context_window": self.context_window, "reserved_final_tokens": self.final_reserve}
         if prompt is not None:
@@ -197,6 +199,10 @@ class _Run:
             metrics.update(prompt_tokens=prompt.tokens, prompt_source=source,
                            estimated_prompt_tokens=getattr(prompt, "estimated_tokens", None))
         return metrics
+
+    async def record_rejection(self, category: str, metrics: dict) -> None:
+        self.stats.rejected_prompt_estimate = metrics["estimated_prompt_tokens"]
+        await self.record({"event": "context", "category": category, **metrics})
 
     async def prepare(self, messages: list[Message]) -> Prompt:
         self.deadline.check()
@@ -317,10 +323,10 @@ class _Run:
             if overflowed is not None or self.context_window - candidate.tokens < self.final_reserve + closing_headroom:
                 self.ws.seen = seen
                 self.context_capped = True
-                await self.record({"event": "context", "category": "final_reserve", **self.context_metrics(candidate)})
+                await self.record_rejection("final_reserve", self.context_metrics(candidate))
                 closing = await self.prepare([*messages, Message("user", FINAL_CONTEXT)])
                 if self.context_window - closing.tokens < self.final_reserve:
-                    await self.record({"event": "context", "category": "no_room", **self.context_metrics(closing)})
+                    await self.record_rejection("no_room", self.context_metrics(closing))
                     raise Stopped("limit_context", "the final report does not fit the remaining context")
                 report = await self.ask(closing)
                 if report.truncated or report.message.tool_calls:
@@ -377,7 +383,7 @@ class _Run:
             try:
                 max_tokens = self.generation_allowance(prompt)
             except Stopped:
-                await self.record({"event": "context", "category": "rejected", **metrics})
+                await self.record_rejection("rejected", metrics)
                 raise
             left, began = self.deadline.check(), time.monotonic()
             self.stats.requests += 1
