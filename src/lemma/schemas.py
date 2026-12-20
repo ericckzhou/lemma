@@ -55,8 +55,13 @@ class Stats(BaseModel):
     input_tokens: int = 0  # all prompts added up
     output_tokens: int = 0
     lemma_git_sha: str | None = None
+    lemma_git_dirty: bool | None = None  # local changes in that checkout; None when Git could not tell
     effective_context_window: int | None = None
-    rejected_prompt_estimate: int | None = None  # raw estimate of the latest locally withheld prompt
+    # The latest prompt a local context check withheld: its raw estimate, the count the check compared,
+    # and the largest prompt that check would have admitted (None when the check was not a prompt size).
+    rejected_prompt_estimate: int | None = None
+    rejected_prompt_tokens: int | None = None
+    rejected_prompt_limit: int | None = None
 
 
 class Report(BaseModel):
