@@ -101,3 +101,8 @@ the Hermes-child arm.
 
 [Configuration and operational limits](docs/OPERATIONS.md) ·
 [Development notes](docs/dev-notes/INDEX.md)
+
+## License
+
+Lemma is licensed under [Apache-2.0](LICENSE). See the [third-party notices](THIRD_PARTY_NOTICES.md)
+for licenses of separately installed dependencies.
