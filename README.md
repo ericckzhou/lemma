@@ -43,7 +43,7 @@ Example arguments to Lemma's one MCP tool, `investigate`:
 
 ```json
 {
-  "root": "/home/you/projects/sample",
+  "root": "/work/sample-repository",
   "questions": ["What batch size does the import command use by default?"]
 }
 ```

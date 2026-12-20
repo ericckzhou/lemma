@@ -1,7 +1,7 @@
 # Copy to ~/.lemma/config.toml, or point LEMMA_CONFIG at your copy.
 
 # Lemma refuses every folder that isn't one of these or inside one. Empty means it refuses everything.
-approved_roots = []  # e.g. ['C:\Users\you\Documents\Projects\my-repo']
+approved_roots = []  # e.g. ['C:/work/sample-repository']
 
 [inference]
 adapter = "strata"  # or "openai": any server that speaks /v1/chat/completions
