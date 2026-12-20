@@ -23,20 +23,27 @@ from .schemas import Report
 from .workspace import Workspace
 
 
-def loaded_git_sha() -> str | None:
-    """Identify the checkout containing the loaded module, if this is an editable install."""
-    source = Path(__file__).resolve().parents[2]
-    if not (source / ".git").exists():
-        return None
+def _git(source: Path, *args: str) -> str | None:
+    # stdin is the MCP transport: the child must not inherit it.
     try:
-        result = subprocess.run(
-            ["git", "-C", str(source), "rev-parse", "--verify", "HEAD"],
-            capture_output=True, text=True, check=True, timeout=2,
-        )
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(source), *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=True, timeout=2).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    sha = result.stdout.strip()
-    return sha if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) else None
+
+
+def loaded_revision(source: Path = Path(__file__).resolve().parents[2]) -> tuple[str | None, bool | None]:
+    """The checkout containing the loaded module, if this is an editable install, and whether it has local changes.
+
+    Either part is None when Git cannot tell: unknown, never assumed clean. Only the fact of a change is kept,
+    never which files changed or how."""
+    if not (source / ".git").exists():
+        return None, None
+    sha = (_git(source, "rev-parse", "--verify", "HEAD") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return None, None
+    status = _git(source, "status", "--porcelain")
+    return sha, None if status is None else bool(status.strip())
 
 
 @dataclass(eq=False)
@@ -56,15 +63,15 @@ class _Job:
 
 class _Runtime:
     def __init__(self, settings: config.Settings, model: inference.Inference, tasks: anyio.abc.TaskGroup,
-                 git_sha: str | None) -> None:
+                 git_sha: str | None, git_dirty: bool | None) -> None:
         self.settings, self.model, self.tasks = settings, model, tasks
-        self.git_sha = git_sha
+        self.git_sha, self.git_dirty = git_sha, git_dirty
         self.admission = anyio.Lock()
         self.pending: set[_Job] = set()
 
     async def investigate(self, root: str, questions: list[str], deadline: Deadline) -> Report:
         report = loop.new_report(self.model.model)
-        report.stats.lemma_git_sha = self.git_sha
+        report.stats.lemma_git_sha, report.stats.lemma_git_dirty = self.git_sha, self.git_dirty
         job = _Job(deadline, report)
         self.pending.add(job)
         self.tasks.start_soon(self._run, job, root, questions)
@@ -119,7 +126,7 @@ class _Runtime:
                     with anyio.CancelScope(shield=True):
                         await anyio.to_thread.run_sync(log, {
                             "event": "end", "run_id": job.report.run_id, "outcome": outcome,
-                            "lemma_git_sha": self.git_sha,
+                            "lemma_git_sha": self.git_sha, "lemma_git_dirty": self.git_dirty,
                             "queue_seconds": (admitted if admitted is not None else ended) - job.deadline.started,
                             "active_seconds": ended - admitted if admitted is not None else 0,
                             "effort": self.model.reasoning_effort or "omitted", "effort_source": self.model.effort_source,
@@ -130,7 +137,7 @@ class _Runtime:
 
 
 def build(settings: config.Settings, llm: inference.Inference | None = None, *,
-          git_sha: str | None = None) -> FastMCP:
+          git_sha: str | None = None, git_dirty: bool | None = None) -> FastMCP:
     @asynccontextmanager
     async def lifespan(app: FastMCP):
         owned = inference.make(settings.inference) if llm is None else None
@@ -138,7 +145,7 @@ def build(settings: config.Settings, llm: inference.Inference | None = None, *,
         assert model is not None
         try:
             async with anyio.create_task_group() as tasks:
-                runtime = _Runtime(settings, model, tasks, git_sha)
+                runtime = _Runtime(settings, model, tasks, git_sha, git_dirty)
                 try:
                     yield runtime
                 finally:
@@ -185,15 +192,17 @@ def main() -> None:
     p.add_argument("--config", type=Path, default=Path(os.environ.get("LEMMA_CONFIG") or Path.home() / ".lemma" / "config.toml"))
     p.add_argument("--version", action="store_true", help="show the loaded package version and checkout revision")
     args = p.parse_args()
-    git_sha = loaded_git_sha()
+    git_sha, git_dirty = loaded_revision()
     if args.version:
-        print(f"lemma-mcp {version('lemma-mcp')} (git {git_sha or 'unavailable'})")
+        state = {True: "dirty", False: "clean", None: "changes unknown"}[git_dirty]
+        print(f"lemma-mcp {version('lemma-mcp')} (git {git_sha}, {state})" if git_sha
+              else f"lemma-mcp {version('lemma-mcp')} (git unavailable)")
         return
     try:
         settings = config.load(args.config)
     except (OSError, ValueError):
         sys.exit("lemma-mcp: configuration is unreadable or invalid")
-    build(settings, git_sha=git_sha).run()
+    build(settings, git_sha=git_sha, git_dirty=git_dirty).run()
 
 
 if __name__ == "__main__":

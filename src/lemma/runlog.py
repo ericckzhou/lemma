@@ -30,7 +30,8 @@ _NUMBERS = {
     "peak_context", "calls_not_run",
     "files_read", "bytes_read", "verification_files", "verification_bytes",
     "context_budget", "provider_context_window", "configured_context_window", "effective_context_window",
-    "reserved_final_tokens", "estimated_prompt_tokens", "rejected_prompt_estimate",
+    "reserved_final_tokens", "estimated_prompt_tokens", "prompt_limit",
+    "rejected_prompt_estimate", "rejected_prompt_tokens", "rejected_prompt_limit",
     "repeated_reads", "overlapping_ranges", "overlapping_lines", "compacted_lines",
 }
 
@@ -59,7 +60,7 @@ class RunLog:
             value = event.get(key)
             if type(value) in (int, float) and 0 <= value <= (1 << 53) - 1 and math.isfinite(value):
                 metrics[key] = value
-        for key in ("truncated", "input_reported", "output_reported"):
+        for key in ("truncated", "input_reported", "output_reported", "lemma_git_dirty"):
             value = event.get(key)
             if type(value) is bool:
                 metrics[key] = value

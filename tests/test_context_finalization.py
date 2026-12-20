@@ -7,7 +7,7 @@ from conftest import FakeModel, answer, finding
 
 from lemma.config import Limits
 from lemma.inference import Completion, ContextOverflow, InferenceTimeout, Message, ProviderCapacity, ToolCall
-from lemma.loop import FINAL_CONTEXT, FINAL_REPORT_TOKENS, investigate
+from lemma.loop import FINAL_CONTEXT, FINAL_MESSAGE_HEADROOM, FINAL_REPORT_TOKENS, investigate
 from lemma.runlog import RunLog
 
 
@@ -47,6 +47,10 @@ def test_large_tool_batch_preserves_report_room_and_citation_visibility(ws, repo
     assert rejection["prompt_tokens"] + rejection["reserved_final_tokens"] > 9000
     assert report.stats.effective_context_window == rejection["effective_context_window"] == 9000
     assert report.stats.rejected_prompt_estimate == rejection["estimated_prompt_tokens"]
+    # The gate compares the calibrated count, not the raw estimate, against window - reserve - headroom.
+    assert report.stats.rejected_prompt_tokens == rejection["prompt_tokens"] > rejection["prompt_limit"]
+    assert report.stats.rejected_prompt_limit == rejection["prompt_limit"] == (
+        9000 - rejection["reserved_final_tokens"] - FINAL_MESSAGE_HEADROOM)
     assert report.stats.requests == 3
 
 
@@ -64,6 +68,7 @@ def test_context_discovery_and_diagnostics_are_distinct(ws, tmp_path):
     assert report.outcome == "done"
     assert report.stats.effective_context_window == 10000
     assert report.stats.rejected_prompt_estimate is None
+    assert report.stats.rejected_prompt_tokens is None and report.stats.rejected_prompt_limit is None
     content = log.path.read_text(encoding="utf-8")
     assert secret not in content
     request = next(row for row in map(json.loads, content.splitlines()) if row["event"] == "inference")
@@ -108,6 +113,7 @@ def test_context_finalization_cannot_replace_a_valid_checkpoint_with_abstention(
     assert report.findings[0].status == "answered" and report.findings[0].coverage_gaps
     assert report.findings[0].evidence[0].valid
     assert report.stats.rejected_prompt_estimate > report.stats.effective_context_window
+    assert report.stats.rejected_prompt_tokens > report.stats.rejected_prompt_limit
 
 
 def test_final_answer_with_coverage_gaps_is_incomplete_even_with_valid_citations(ws):
@@ -146,5 +152,7 @@ def test_hard_context_rejection_records_unsent_estimate_without_prompt_content(w
     _, rejection, end = map(json.loads, content.splitlines())
     assert rejection["category"] == "rejected"
     assert rejection["prompt_tokens"] == rejection["estimated_prompt_tokens"] > 100
+    assert rejection["prompt_limit"] == 99  # a prompt must leave at least one token to generate
     assert end["effective_context_window"] == 100
     assert end["rejected_prompt_estimate"] == report.stats.rejected_prompt_estimate == rejection["prompt_tokens"]
+    assert end["rejected_prompt_tokens"] == rejection["prompt_tokens"] and end["rejected_prompt_limit"] == 99

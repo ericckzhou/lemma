@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 import anyio
@@ -197,7 +198,7 @@ def test_example_config_loads_and_typos_are_errors(tmp_path):
 def test_mcp_tool_end_to_end(repo, settings, tmp_path):
     async def go():
         model = FakeModel([("Read", {"path": "src/app.py"})], answer(finding()))
-        async with connect(server.build(settings, model, git_sha="a" * 40)._mcp_server) as client:
+        async with connect(server.build(settings, model, git_sha="a" * 40, git_dirty=True)._mcp_server) as client:
             (tool,) = (await client.list_tools()).tools
             ok = await client.call_tool("investigate", {"root": str(repo), "questions": ["timeout?"]})
             refused = await client.call_tool("investigate", {"root": str(tmp_path), "questions": ["timeout?"]})
@@ -208,20 +209,55 @@ def test_mcp_tool_end_to_end(repo, settings, tmp_path):
     assert tool.name == "investigate" and tool.annotations.readOnlyHint and "at most 1" in tool.description
     assert not ok.isError and ok.structuredContent["references_valid"] and ok.structuredContent["stats"]["model"] == "fake"
     assert ok.structuredContent["stats"]["lemma_git_sha"] == "a" * 40
+    assert ok.structuredContent["stats"]["lemma_git_dirty"] is True
     assert ok.structuredContent["stats"]["effective_context_window"] == 100_000
     assert ok.structuredContent["stats"]["rejected_prompt_estimate"] is None
     rows = [json.loads(line) for path in settings.log_dir.glob("*.jsonl") for line in path.read_text().splitlines()]
     metrics = [row for row in rows if row["run_id"] == ok.structuredContent["run_id"]]
-    assert metrics and all(row["lemma_git_sha"] == "a" * 40 for row in metrics if row["event"] != "tool")
+    assert metrics and all(row["lemma_git_sha"] == "a" * 40 and row["lemma_git_dirty"] is True
+                           for row in metrics if row["event"] != "tool")
     assert refused.isError and "approved" in refused.content[0].text
     assert many.isError and "between 1 and 1" in many.content[0].text
 
 
 def test_version_reports_checkout_without_loading_config(monkeypatch, capsys):
-    monkeypatch.setattr(server, "loaded_git_sha", lambda: "a" * 40)
     monkeypatch.setattr(server, "version", lambda name: "0.1.0")
     monkeypatch.setattr(server.sys, "argv", ["lemma-mcp", "--version", "--config", "missing.toml"])
+    printed = []
+    for revision in [("a" * 40, True), ("a" * 40, False), ("a" * 40, None), (None, None)]:
+        monkeypatch.setattr(server, "loaded_revision", lambda: revision)
+        server.main()
+        printed.append(capsys.readouterr().out)
 
-    server.main()
+    assert printed == [f"lemma-mcp 0.1.0 (git {'a' * 40}, dirty)\n", f"lemma-mcp 0.1.0 (git {'a' * 40}, clean)\n",
+                       f"lemma-mcp 0.1.0 (git {'a' * 40}, changes unknown)\n", "lemma-mcp 0.1.0 (git unavailable)\n"]
 
-    assert capsys.readouterr().out == f"lemma-mcp 0.1.0 (git {'a' * 40})\n"
+
+@pytest.mark.parametrize("status, dirty", [("", False), (" M src/lemma/secret_name.py\n?? notes.txt\n", True),
+                                           (None, None)])
+def test_loaded_revision_reports_changes_without_filenames_and_unknown_as_unknown(tmp_path, monkeypatch, status, dirty):
+    (tmp_path / ".git").mkdir()
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(kwargs)
+        if "rev-parse" in argv:
+            return subprocess.CompletedProcess(argv, 0, "b" * 40 + "\n", "")
+        if status is None:
+            raise subprocess.CalledProcessError(128, argv)
+        return subprocess.CompletedProcess(argv, 0, status, "")
+
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+
+    assert server.loaded_revision(tmp_path) == ("b" * 40, dirty)
+    assert len(calls) == 2 and all(call["stdin"] is subprocess.DEVNULL for call in calls)
+
+
+def test_loaded_revision_is_unknown_without_a_checkout_or_git(tmp_path, monkeypatch):
+    def fail(argv, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(server.subprocess, "run", fail)
+    assert server.loaded_revision(tmp_path) == (None, None)
+    (tmp_path / ".git").mkdir()
+    assert server.loaded_revision(tmp_path) == (None, None)  # an unknown revision is never reported as clean

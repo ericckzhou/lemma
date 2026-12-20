@@ -189,7 +189,7 @@ class _Run:
         return reserve
 
     def context_metrics(self, prompt: Prompt | None = None) -> dict:
-        metrics = {"lemma_git_sha": self.stats.lemma_git_sha,
+        metrics = {"lemma_git_sha": self.stats.lemma_git_sha, "lemma_git_dirty": self.stats.lemma_git_dirty,
                    "context_budget": self.limits.context_budget, "provider_context_window": self.provider_window,
                    "configured_context_window": self.llm.context_window,
                    "effective_context_window": self.context_window, "reserved_final_tokens": self.final_reserve}
@@ -200,9 +200,10 @@ class _Run:
                            estimated_prompt_tokens=getattr(prompt, "estimated_tokens", None))
         return metrics
 
-    async def record_rejection(self, category: str, metrics: dict) -> None:
+    async def record_rejection(self, category: str, metrics: dict, limit: int | None) -> None:
         self.stats.rejected_prompt_estimate = metrics["estimated_prompt_tokens"]
-        await self.record({"event": "context", "category": category, **metrics})
+        self.stats.rejected_prompt_tokens, self.stats.rejected_prompt_limit = metrics["prompt_tokens"], limit
+        await self.record({"event": "context", "category": category, "prompt_limit": limit, **metrics})
 
     async def prepare(self, messages: list[Message]) -> Prompt:
         self.deadline.check()
@@ -323,10 +324,13 @@ class _Run:
             if overflowed is not None or self.context_window - candidate.tokens < self.final_reserve + closing_headroom:
                 self.ws.seen = seen
                 self.context_capped = True
-                await self.record_rejection("final_reserve", self.context_metrics(candidate))
+                headroom = FINAL_MESSAGE_HEADROOM if overflowed is not None else closing_headroom
+                await self.record_rejection("final_reserve", self.context_metrics(candidate),
+                                            self.context_window - self.final_reserve - headroom)
                 closing = await self.prepare([*messages, Message("user", FINAL_CONTEXT)])
                 if self.context_window - closing.tokens < self.final_reserve:
-                    await self.record_rejection("no_room", self.context_metrics(closing))
+                    await self.record_rejection("no_room", self.context_metrics(closing),
+                                                self.context_window - self.final_reserve)
                     raise Stopped("limit_context", "the final report does not fit the remaining context")
                 report = await self.ask(closing)
                 if report.truncated or report.message.tool_calls:
@@ -339,12 +343,14 @@ class _Run:
         limits = self.limits
         available = self.context_window - prompt.tokens
         if available <= 0:
-            raise Stopped("limit_context", "the prompt leaves no room for generation")
+            raise Stopped("limit_context", "the prompt leaves no room for generation",
+                          prompt_limit=self.context_window - 1)
         if limits.max_total_input_tokens is not None:
             if not prompt.verified_bound:
                 raise Stopped("limit_context", "the aggregate input limit requires a verified prompt token bound")
             if self.input_charged + prompt.tokens > limits.max_total_input_tokens:
-                raise Stopped("limit_context", "the aggregate input token limit would be exceeded")
+                raise Stopped("limit_context", "the aggregate input token limit would be exceeded",
+                              prompt_limit=limits.max_total_input_tokens - self.input_charged)
         if limits.max_total_output_tokens is not None:
             remaining = limits.max_total_output_tokens - self.output_charged
             if remaining <= 0:
@@ -382,8 +388,8 @@ class _Run:
             metrics = self.context_metrics(prompt)
             try:
                 max_tokens = self.generation_allowance(prompt)
-            except Stopped:
-                await self.record_rejection("rejected", metrics)
+            except Stopped as stop:
+                await self.record_rejection("rejected", metrics, stop.prompt_limit)
                 raise
             left, began = self.deadline.check(), time.monotonic()
             self.stats.requests += 1
