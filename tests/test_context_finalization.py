@@ -7,7 +7,7 @@ from conftest import FakeModel, answer, finding
 
 from lemma.config import Limits
 from lemma.inference import Completion, ContextOverflow, InferenceTimeout, Message, ProviderCapacity, ToolCall
-from lemma.loop import FINAL_CONTEXT, FINAL_MESSAGE_HEADROOM, FINAL_REPORT_TOKENS, investigate
+from lemma.loop import ASK, FINAL_CONTEXT, FINAL_MESSAGE_HEADROOM, FINAL_REPORT_TOKENS, investigate
 from lemma.runlog import RunLog
 
 
@@ -125,6 +125,52 @@ def test_final_answer_with_coverage_gaps_is_incomplete_even_with_valid_citations
     assert report.outcome == "incomplete" and report.unanswered == [1]
     assert not report.references_valid and report.findings[0].evidence[0].valid
     assert report.findings[0].coverage_gaps == ["Caller behavior remains unverified."]
+
+
+CALLERS = "Callers outside src/."
+
+
+@pytest.mark.parametrize(("declared", "extra", "outcome"), [
+    ([CALLERS], {"out_of_scope": [{"exclusion": 1, "note": "Other callers."}]}, "done"),
+    ([CALLERS], {"out_of_scope": [{"exclusion": 1, "note": "Other callers."}], "coverage_gaps": ["Retries."]}, "incomplete"),
+    ([CALLERS], {"coverage_gaps": ["Other callers."]}, "incomplete"),  # only the model's explicit link excuses a gap
+    ([CALLERS], {"out_of_scope": [{"exclusion": 2, "note": "Other callers."}]}, "incomplete"),
+    ([CALLERS], {"out_of_scope": [{"exclusion": 0, "note": "Other callers."}]}, "incomplete"),
+    ([CALLERS], {"out_of_scope": [{"exclusion": True, "note": "Other callers."}]}, "incomplete"),
+    ([CALLERS], {"out_of_scope": [{"exclusion": 1, "note": " "}]}, "incomplete"),
+    ([CALLERS], {"out_of_scope": ["Other callers."]}, "incomplete"),
+    ([], {"out_of_scope": [{"exclusion": 1, "note": "Other callers."}]}, "incomplete"),
+])
+def test_only_a_declared_exclusion_excuses_unchecked_work(ws, declared, extra, outcome):
+    model = MeteredModel([("Read", {"path": "src/app.py"})], answer(finding(**extra)))
+    report = anyio.run(partial(investigate, ["Synthetic audit"], ws, model, Limits(), out_of_scope=declared))
+    assert report.outcome == outcome
+    assert report.references_valid == (outcome == "done") and report.unanswered == ([] if outcome == "done" else [1])
+    assert bool(report.findings[0].coverage_gaps) == (outcome == "incomplete")
+    if outcome == "done":
+        assert [n.model_dump() for n in report.findings[0].out_of_scope] == [
+            {"exclusion": 1, "declared": CALLERS, "note": "Other callers."}]
+        assert report.warnings == [f"question 1: not checked, excluded by the caller: {CALLERS}"]
+
+
+def test_exclusions_excuse_neither_bad_citations_nor_missing_answers(ws):
+    note = {"out_of_scope": [{"exclusion": 1, "note": "Other callers."}]}
+    for reply, outcome in ((answer(finding(line=999, **note)), "done"), (answer(), "incomplete")):
+        report = anyio.run(partial(investigate, ["Synthetic audit"], ws, MeteredModel(reply), Limits(), out_of_scope=[CALLERS]))
+        assert report.outcome == outcome and not report.references_valid
+
+
+def test_the_prompt_names_exclusions_only_when_declared(ws):
+    def asked(declared):
+        model = MeteredModel(answer(finding(status="insufficient", evidence=[])))
+        anyio.run(partial(investigate, ["Synthetic audit"], ws, model, Limits(), out_of_scope=declared))
+        return model.seen[0][1].content
+    plain = asked([])
+    assert plain == ASK.format(questions="1. Synthetic audit")
+    assert asked(["The {name} field.", CALLERS]).startswith(plain)
+    assert f"1. The {{name}} field.\n2. {CALLERS}" in asked(["The {name} field.", CALLERS])
+    with pytest.raises(ValueError):
+        asked([" "])
 
 
 def test_calls_after_an_overflowing_result_in_the_same_turn_are_not_run(ws, repo):

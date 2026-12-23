@@ -63,6 +63,11 @@ class _Coverage:
             setattr(self, key, getattr(self, key) + count)
 
 
+def _names_git(pattern: str) -> int:
+    """1 when a pattern asks for Git metadata itself: leaving that out is an omission worth reporting."""
+    return int(".git" in pattern.replace("\\", "/").split("/"))
+
+
 def _matches(name: str, patterns: list[str]) -> bool:
     return any(fnmatch(name.lower(), p.lower()) for p in patterns)
 
@@ -247,6 +252,8 @@ class Workspace:
             subdirs = []
             for entry in entries:
                 check()
+                if entry.name == ".git":  # Git metadata is never source: a fixed exclusion the tools state, not an omission
+                    continue
                 path = (*folder, entry.name)
                 if entry.excluded:
                     coverage.policy += 1
@@ -377,7 +384,7 @@ class Workspace:
         pattern = str(pattern).replace("\\", "/")
         if pattern.startswith("/") or ":" in pattern or ".." in pattern:
             raise Refused("use a pattern relative to the repository root")
-        coverage = _Coverage()
+        coverage = _Coverage(policy=_names_git(pattern))
         names = [n for n in self.files((), coverage, self._check)
                  if PurePosixPath(n).full_match(pattern, case_sensitive=False)]
         return self._search_result("Glob", names, "No files found in the searched scope.", coverage)[0]
@@ -389,7 +396,7 @@ class Workspace:
             rx = regex.compile(pattern, regex.IGNORECASE if ignore_case else 0)
         except regex.error as exc:
             raise ToolError(f"bad pattern: {exc}") from exc
-        coverage = _Coverage()
+        coverage = _Coverage(policy=_names_git(glob or ""))
         end = time.monotonic() + GREP_SECONDS
 
         def search_time() -> float:

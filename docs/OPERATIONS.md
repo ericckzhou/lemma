@@ -90,10 +90,19 @@ were checked when recorded. They do not establish that the investigation
 covered the full question. A final reply that leaves questions unanswered
 or declares coverage gaps for them has the `incomplete` outcome.
 
+A caller can pass `out_of_scope`: what the questions deliberately leave out.
+Lemma numbers the entries, and the model may attach a note to one of those
+numbers. Such a note does not make the run `incomplete`; it is returned in the
+finding's `out_of_scope` with the caller's own text, and a report warning names
+each exclusion used. An entry that names no declared exclusion becomes a
+coverage gap. Code checks the number, not whether the note belongs under it,
+so read the notes. Exclusions never excuse invalid citations or missing answers.
+
 Grep and Glob report zero results within their searched scope. Tool output
 and report warnings flag omissions such as policy exclusions, access
 failures, files Grep cannot read as text, shortened or omitted results, and
-search caps or timeouts. Coverage warnings can accompany valid citations.
+search caps or timeouts. Git metadata (`.git`) is always left out and is
+flagged only when a pattern names it. Coverage warnings can accompany valid citations.
 Even a search with no warnings is limited by its chosen path, pattern,
 and filters.
 

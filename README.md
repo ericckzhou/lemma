@@ -48,6 +48,9 @@ Example arguments to Lemma's one MCP tool, `investigate`:
 }
 ```
 
+Optional: `"out_of_scope": ["Callers outside the import module."]` declares what
+the question leaves out. Anything else left unchecked makes the outcome `incomplete`.
+
 Excerpt from an illustrative response:
 
 ```json

@@ -220,6 +220,19 @@ def test_mcp_tool_end_to_end(repo, settings, tmp_path):
     assert many.isError and "between 1 and 1" in many.content[0].text
 
 
+def test_declared_exclusions_reach_the_run_through_the_tool(repo, settings):
+    async def go():
+        model = FakeModel([("Read", {"path": "src/app.py"})],
+                          answer(finding(out_of_scope=[{"exclusion": 1, "note": "Not followed."}])))
+        async with connect(server.build(settings, model)._mcp_server) as client:
+            return await client.call_tool("investigate", {"root": str(repo), "questions": ["timeout?"],
+                                                          "out_of_scope": ["Callers."]})
+
+    report = anyio.run(go).structuredContent
+    assert report["outcome"] == "done" and report["references_valid"]
+    assert report["findings"][0]["out_of_scope"] == [{"exclusion": 1, "declared": "Callers.", "note": "Not followed."}]
+
+
 def test_version_reports_checkout_without_loading_config(monkeypatch, capsys):
     monkeypatch.setattr(server, "version", lambda name: "0.1.0")
     monkeypatch.setattr(server.sys, "argv", ["lemma-mcp", "--version", "--config", "missing.toml"])
