@@ -23,6 +23,8 @@ mostly single-trial, on a development set. Treat the results as directions, not 
 - [tool-limit-and-read-footer.md](02-tool-trust/tool-limit-and-read-footer.md): the final turn at the tool-call cap
   (no regression at 12; at cap 4 correct-with-valid-citations +0.23) and the whole-file Read line count (removed the
   end-of-file off-by-one citation); both merged.
+- [declared-exclusions.md](02-tool-trust/declared-exclusions.md): caller-declared `out_of_scope` and the fixed `.git`
+  exclusion, so truthful scope notes stop reading as incomplete work (experimental; no live measurement yet).
 
 ## 03 Model optimization
 - [reasoning-effort.md](03-model-optimization/reasoning-effort.md): high vs low reasoning effort. E2a kept high on a

@@ -69,12 +69,13 @@ class _Runtime:
         self.admission = anyio.Lock()
         self.pending: set[_Job] = set()
 
-    async def investigate(self, root: str, questions: list[str], deadline: Deadline) -> Report:
+    async def investigate(self, root: str, questions: list[str], deadline: Deadline,
+                          out_of_scope: list[str] | None = None) -> Report:
         report = loop.new_report(self.model.model)
         report.stats.lemma_git_sha, report.stats.lemma_git_dirty = self.git_sha, self.git_dirty
         job = _Job(deadline, report)
         self.pending.add(job)
-        self.tasks.start_soon(self._run, job, root, questions)
+        self.tasks.start_soon(self._run, job, root, questions, out_of_scope or [])
         try:
             with anyio.move_on_after(max(0.0, deadline.remaining())):
                 await job.done.wait()
@@ -89,7 +90,7 @@ class _Runtime:
             return job.result
         return loop.stopped_report(job.report, len(questions), deadline, Stopped("cancelled"))
 
-    async def _run(self, job: _Job, root: str, questions: list[str]) -> None:
+    async def _run(self, job: _Job, root: str, questions: list[str], out_of_scope: list[str]) -> None:
         log = RunLog(self.settings.log_dir)
         admitted = None
         entered_loop = False
@@ -107,7 +108,8 @@ class _Runtime:
                         entered_loop = True
                         result = await loop.investigate(questions, ws, self.model, self.settings.limits,
                                                         log, deadline=job.deadline,
-                                                        report=job.report, admitted=admitted)
+                                                        report=job.report, admitted=admitted,
+                                                        out_of_scope=out_of_scope)
                     finally:
                         with anyio.CancelScope(shield=True):
                             await anyio.to_thread.run_sync(ws.close)
@@ -162,12 +164,12 @@ def build(settings: config.Settings, llm: inference.Inference | None = None, *,
                   "Check the cited lines before relying on an answer, above all one that says something does not exist.",
                   lifespan=lifespan)
 
-    async def investigate(root: str, questions: list[str]) -> Report:
+    async def investigate(root: str, questions: list[str], out_of_scope: list[str] | None = None) -> Report:
         deadline = Deadline(settings.limits.max_seconds)
         if not 1 <= len(questions) <= most:
             raise ValueError(f"send between 1 and {most} question(s) per task")
         runtime = mcp.get_context().request_context.lifespan_context
-        return await runtime.investigate(root, questions, deadline)
+        return await runtime.investigate(root, questions, deadline, out_of_scope)
 
     mcp.add_tool(investigate, annotations=ToolAnnotations(title="Investigate a repository", readOnlyHint=True, openWorldHint=False),
                  description= 
@@ -182,7 +184,9 @@ def build(settings: config.Settings, llm: inference.Inference | None = None, *,
                  "edits, and command execution. "
                  "root: absolute repository path inside an approved folder. "
                  "questions: specific, independently checkable; "
-                 f"at most {most} per call.")
+                 f"at most {most} per call. "
+                 "out_of_scope: optional; what the questions deliberately leave out, one item per entry. Anything else "
+                 "left unchecked makes the result incomplete.")
 
     return mcp
 

@@ -2,7 +2,7 @@
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from uuid import uuid4
 
 import anyio
@@ -11,7 +11,7 @@ from . import evidence
 from .config import DEFAULT_CONTEXT_BUDGET, Limits
 from .deadline import Deadline, Stopped
 from .inference import MESSAGE_FRAMING, Completion, ContextOverflow, Inference, InferenceError, InferenceTimeout, Message, Prompt, Tool, Unavailable
-from .schemas import Answer, Finding, Report, Stats
+from .schemas import Answer, Finding, Report, ScopeNote, Stats
 from .workspace import Refused, ToolError, Workspace
 
 
@@ -23,9 +23,9 @@ _WORKSPACE_TOOLS = [
     (Tool("Read", "Read a text file as numbered lines. offset is the first line, from 1.",
           _schema("path", path="string", offset="integer", limit="integer")), "read"),
     (Tool("Grep", "Search file contents with a regular expression, case-sensitive unless ignore_case. Optional path (file or "
-          "folder) and glob filter. Dependency and build folders are skipped.",
+          "folder) and glob filter. Git metadata, dependency and build folders are skipped.",
           _schema("pattern", pattern="string", path="string", glob="string", ignore_case="boolean")), "grep"),
-    (Tool("Glob", "List files matching a pattern such as **/*.py. Dependency and build folders are skipped.",
+    (Tool("Glob", "List files matching a pattern such as **/*.py. Git metadata, dependency and build folders are skipped.",
           _schema("pattern", pattern="string")), "glob"),
 ]
 TOOLS = [tool for tool, _ in _WORKSPACE_TOOLS]
@@ -46,6 +46,16 @@ Evidence is a line the tools showed you, by its line number; its text is copied 
 Use narrow reads and reuse lines already shown. List unchecked aspects in coverage_gaps.
 When making more tool calls, you may put the same JSON format in your assistant text to checkpoint
 findings based on evidence already shown. Keep each checkpoint cumulative for its question."""
+# Added only when the caller declares exclusions: without any, nothing can be out of scope.
+ASK_EXCLUSIONS = """
+
+The caller excluded the following from this task. Do not investigate them.
+
+{exclusions}
+
+For something left unchecked only because of one of these exclusions, add to that finding
+"out_of_scope": [{{"exclusion": its number, "note": "what was left unchecked"}}]
+Everything else left unchecked belongs in coverage_gaps. When unsure, use coverage_gaps."""
 NOT_RUN = "Error: not run: the tool-call limit is reached."
 FINAL = "The tool-call limit is reached. Reply now with the JSON object only, using what the tools have shown you."
 FINAL_CONTEXT = ("The context budget stopped further tool use. Reply now with the JSON report using the available evidence. "
@@ -77,13 +87,16 @@ def _partial(finding: Finding) -> Finding:
 
 async def investigate(questions: list[str], ws: Workspace, llm: Inference, limits: Limits,
                       log: Callable[[dict], None] = lambda event: None, *, deadline: Deadline | None = None,
-                      report: Report | None = None, admitted: float | None = None) -> Report:
+                      report: Report | None = None, admitted: float | None = None,
+                      out_of_scope: Sequence[str] = ()) -> Report:
     deadline = deadline or Deadline(limits.max_seconds)
     report = report if report is not None else new_report(llm.model)
     admitted = admitted if admitted is not None else deadline.started
     if not 1 <= len(questions) <= limits.max_questions:
         raise ValueError(f"send between 1 and {limits.max_questions} question(s) per task")
-    run = _Run(ws, llm, limits, report, log, deadline, len(questions))
+    if not all(e.strip() for e in out_of_scope):
+        raise ValueError("an out_of_scope entry is empty")
+    run = _Run(ws, llm, limits, report, log, deadline, len(questions), out_of_scope)
     judged = False
     try:
         deadline.check()
@@ -102,7 +115,8 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
         verify_started = time.monotonic()
         files_before, bytes_before = ws.files_read, ws.bytes_read
         try:
-            await anyio.to_thread.run_sync(_judge, report, reply, len(questions), ws, deadline.check)
+            await anyio.to_thread.run_sync(_judge, report, reply, len(questions), ws, deadline.check,
+                                              out_of_scope)
         finally:
             run.verification_seconds = time.monotonic() - verify_started
             run.verification_files = ws.files_read - files_before
@@ -156,11 +170,12 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
 
 class _Run:
     def __init__(self, ws: Workspace, llm: Inference, limits: Limits, report: Report, log: Callable[[dict], None],
-                 deadline: Deadline, question_count: int) -> None:
+                 deadline: Deadline, question_count: int, out_of_scope: Sequence[str] = ()) -> None:
         self.ws, self.llm, self.limits = ws, llm, limits
         self.stats, self.log, self.run_id = report.stats, log, report.run_id
         self.deadline = deadline
         self.report, self.question_count = report, question_count
+        self.out_of_scope = out_of_scope
         self.input_charged = self.output_charged = self.unknown_usage_attempts = 0
         self.verification_seconds = 0.0
         self.verification_files = self.verification_bytes = 0
@@ -272,13 +287,15 @@ class _Run:
         for answer in answers:
             self.deadline.check()
             if 1 <= answer.question <= self.question_count:
-                finding = _checked_finding(answer, verifier, self.deadline.check)
+                finding = _checked_finding(answer, verifier, self.deadline.check, self.out_of_scope)
                 if _usable(finding) and finding.status == "answered":
                     self.report._checkpoints[finding.question] = finding
 
     async def converse(self, questions: list[str]) -> str:
         self.deadline.check()
         ask = ASK.format(questions="\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1)))
+        if self.out_of_scope:
+            ask += ASK_EXCLUSIONS.format(exclusions="\n".join(f"{i}. {e}" for i, e in enumerate(self.out_of_scope, 1)))
         messages = [Message("system", SYSTEM), Message("user", ask)]
         prompt = await self.prepare(messages)
         while True:
@@ -481,7 +498,8 @@ def parse(text: str, check: Callable[[], object] = lambda: None) -> list[Answer]
     return None
 
 
-def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Callable[[], object]) -> None:
+def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Callable[[], object],
+           out_of_scope: Sequence[str] = ()) -> None:
     check()
     answers = parse(text, check)
     if answers is None:
@@ -494,25 +512,43 @@ def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Call
             report.warnings.append(f"ignored an extra answer for question {a.question}")
             continue
         seen.add(a.question)
-        f = _checked_finding(a, verifier, check)
+        f = _checked_finding(a, verifier, check, out_of_scope)
         report.findings.append(f)
         problems = [f"{e.file}:{e.line}: {e.problem}" for e in f.evidence if not e.valid]
         if f.status == "answered" and not f.evidence:
             problems.append("answered without evidence")
         report.warnings += [f"question {f.question}: {p}" for p in problems]
+        report.warnings += [f"question {f.question}: not checked, excluded by the caller: {declared}"
+                            for declared in dict.fromkeys(n.declared for n in f.out_of_scope)]
         sound = sound and not problems
     report.unanswered = [i for i in range(1, questions + 1) if i not in seen]
     report.references_valid = sound and not report.unanswered
 
 
-def _checked_finding(answer: Answer, verifier: evidence.Verifier, check: Callable[[], object]) -> Finding:
+def _scope_notes(answer: Answer, declared: Sequence[str]) -> tuple[list[ScopeNote], list[str]]:
+    """Split the model's out_of_scope entries into those naming a declared exclusion and those that do not, which
+    are coverage gaps: the model cannot excuse unchecked work the caller did not exclude."""
+    notes, gaps = [], []
+    for entry in answer.out_of_scope:
+        number, note = (entry.get("exclusion"), entry.get("note")) if isinstance(entry, dict) else (None, None)
+        if type(number) is int and 1 <= number <= len(declared) and isinstance(note, str) and note.strip():
+            notes.append(ScopeNote(exclusion=number, declared=declared[number - 1], note=note))
+        else:
+            gaps.append("Reported out of scope without a declared exclusion: "
+                        + (note if isinstance(note, str) else json.dumps(entry)))
+    return notes, gaps
+
+
+def _checked_finding(answer: Answer, verifier: evidence.Verifier, check: Callable[[], object],
+                     out_of_scope: Sequence[str] = ()) -> Finding:
     checked = []
     for ref in answer.evidence:
         check()
         checked.append(verifier.check(ref))
         check()
+    notes, gaps = _scope_notes(answer, out_of_scope)
     return Finding(question=answer.question, status=answer.status, answer=answer.answer,
-                   evidence=checked, coverage_gaps=answer.coverage_gaps)
+                   evidence=checked, coverage_gaps=answer.coverage_gaps + gaps, out_of_scope=notes)
 
 
 def _usable(finding: Finding) -> bool:

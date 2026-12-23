@@ -1,6 +1,6 @@
 """What the model must answer with, and what callers get back."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -23,6 +23,14 @@ class CheckedEvidence(Evidence):
     problem: str | None = None
 
 
+class ScopeNote(BaseModel):
+    """Something left unchecked because the caller excluded it. `declared` is the caller's own text, copied by Lemma."""
+
+    exclusion: int
+    declared: str
+    note: str
+
+
 class Answer(BaseModel):
     """One answer as the model wrote it."""
 
@@ -31,6 +39,7 @@ class Answer(BaseModel):
     answer: str
     evidence: list[Evidence] = []
     coverage_gaps: list[str] = []
+    out_of_scope: list[Any] = []  # as claimed: an entry that names no declared exclusion becomes a coverage gap
 
 
 class Finding(BaseModel):
@@ -41,6 +50,7 @@ class Finding(BaseModel):
     answer: str
     evidence: list[CheckedEvidence]
     coverage_gaps: list[str] = []
+    out_of_scope: list[ScopeNote] = []
 
 
 class Stats(BaseModel):

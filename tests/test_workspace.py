@@ -72,6 +72,24 @@ def test_symlink_out_of_the_repository_is_refused(ws, repo, tmp_path):
     assert "SECRET" not in ws.grep("SECRET")
 
 
+@pytest.mark.parametrize("nested", ["", "vendored/"])
+def test_git_metadata_is_never_searched_and_is_not_an_omission(repo, settings, nested):
+    (repo / ".env").unlink()
+    (repo / "node_modules" / "lib.js").unlink()
+    (repo / "node_modules").rmdir()
+    (repo / nested / ".git").mkdir(parents=True)
+    (repo / nested / ".git" / "config").write_text("TIMEOUT = 1\n", encoding="utf-8")
+    with Workspace(repo, settings) as ws:
+        assert ws.glob("**/*").splitlines() == ["README.md", "src/app.py"]
+        assert ".git" not in ws.grep("TIMEOUT") and ws.search_warnings() == []
+        for out in (ws.glob(f"{nested}.git/*"), ws.grep("TIMEOUT", glob="**/.git/config")):  # asked for by name
+            assert "INCOMPLETE: 1 policy exclusions." in out and "TIMEOUT = 1" not in out
+        with pytest.raises(Refused):
+            ws.read(f"{nested}.git/config")
+        (repo / ".env").write_text("SECRET=hunter2\n", encoding="utf-8")
+        assert "INCOMPLETE: 1 policy exclusions." in ws.glob("**/*.py")  # any other denied name still counts
+
+
 def test_searches_leave_out_secrets_and_dependencies(ws):
     assert "hunter2" not in ws.grep("SECRET")
     assert ws.glob("**/*").splitlines() == ["README.md", "src/app.py", "(INCOMPLETE: 2 policy exclusions.)"]
