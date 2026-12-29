@@ -161,6 +161,8 @@ def test_unseen_citations_never_read_contents_and_aliases_share_one_digest(ws, m
     checked = [verifier.check(Evidence(file=name, line=line)) for name, line in refs]
     assert all(c.valid for c in checked)
     assert [c.file for c in checked] == [name for name, _ in refs]
+    assert [c.source_path for c in checked] == [APP, APP, "README.md", APP]
+    assert [c.source_sha256 for c in checked] == [original(p)[1] for p in (APP, APP, "README.md", APP)]
     assert reads == [APP, "README.md"]
 
 
@@ -173,4 +175,5 @@ def test_raw_bytes_and_mixed_observed_versions(ws, repo):
     ws.read("lossy.txt", offset=2, limit=1)
     verifier = evidence.Verifier(ws)
     assert verifier.check(Evidence(file="lossy.txt", line=2)).valid
-    assert not verifier.check(Evidence(file="lossy.txt", line=1)).valid
+    stale = verifier.check(Evidence(file="lossy.txt", line=1))
+    assert not stale.valid and stale.source_path is None and stale.source_sha256 is None

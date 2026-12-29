@@ -13,7 +13,11 @@ class Verifier:
 
     def check(self, e: Evidence) -> CheckedEvidence:
         quote, problem = self._check(e)
-        return CheckedEvidence(file=e.file, line=e.line, quote=quote, valid=problem is None, problem=problem)
+        bound = {}
+        if problem is None:
+            name = self.names[e.file]
+            bound = {"source_path": name, "source_sha256": self.files[name][0]}
+        return CheckedEvidence(file=e.file, line=e.line, quote=quote, valid=problem is None, problem=problem, **bound)
 
     def _check(self, e: Evidence) -> tuple[str, str | None]:
         try:

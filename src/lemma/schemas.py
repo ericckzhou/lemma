@@ -21,6 +21,8 @@ class CheckedEvidence(Evidence):
     quote: str
     valid: bool
     problem: str | None = None
+    source_path: str | None = None  # canonical workspace-relative path, only after a successful check
+    source_sha256: str | None = None  # checked raw file bytes, not the target Git identity
 
 
 class ScopeNote(BaseModel):
