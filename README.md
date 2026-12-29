@@ -11,6 +11,25 @@ and file reads out of its own context.
 the model saw each cited line in full and that the file's bytes match at
 verification. The model can still get the answer wrong or miss relevant code.
 
+## Benchmarks: input tokens saved
+
+**51–53% fewer input tokens** when Hermes delegated to Lemma instead of a
+Hermes child agent. **82% fewer input tokens** when Lemma ran standalone
+instead of Hermes.
+
+| Comparison | Baseline input | Input with Lemma | Input tokens saved per trial | Correct (baseline → Lemma) |
+| --- | ---: | ---: | ---: | ---: |
+| Standalone | 14,471 | 2,592 | **11,879 (82.1%)** | 86/90 → 81/90 |
+| Delegation, first study | 19,648 | 9,566 | **10,082 (51.3%)** | 86/90 → 78/90 |
+| Delegation, follow-up | 20,598 | 9,678 | **10,920 (53.0%)** | 87/90 → 85/90 |
+
+These historical local runs used 30 short questions on one synthetic
+repository, repeated three times per configuration. Input counts are means
+per trial, include cached prompt tokens, and sum parent and child usage for
+delegation. The savings came with fewer correct answers in these runs; they
+do not establish cloud billing savings or performance on other repositories.
+[See the methodology and full results](docs/BENCHMARKS.md).
+
 ## Quick start
 
 1. With [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer, run `uv sync` from a Lemma checkout.
@@ -93,14 +112,6 @@ Excerpt from an illustrative response:
 - **Platform support.** Use Windows on a fixed local NTFS volume or Linux
   (x86-64 or ARM64) with `openat2` and a supported filesystem.
   See [filesystem and trust requirements](docs/OPERATIONS.md#filesystem-and-trust-boundaries).
-
-## Benchmarks
-
-In a historical comparison on one synthetic repository, replacing a Hermes
-child agent with Lemma reduced combined parent and child input tokens by 51%.
-The Lemma-child arm answered 78 of 90 correctly, compared with 86 of 90 for
-the Hermes-child arm.
-[Methodology, repeat evaluation and citation results](docs/BENCHMARKS.md).
 
 [Configuration and operational limits](docs/OPERATIONS.md) ·
 [Development notes](docs/dev-notes/INDEX.md)
