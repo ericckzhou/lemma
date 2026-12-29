@@ -1,5 +1,6 @@
 import json
 from functools import partial
+from hashlib import sha256
 
 import anyio
 import pytest
@@ -61,9 +62,13 @@ def test_several_references_are_checked_one_by_one(ws):
     assert not r.references_valid  # one unseen line is enough
 
 
-def test_response_keeps_production_evidence_fields(ws):
-    r, _ = run(ws, READ, answer(finding()))
-    assert set(r.model_dump()["findings"][0]["evidence"][0]) == {"file", "line", "quote", "valid", "problem"}
+def test_response_keeps_production_evidence_fields(ws, repo):
+    model_ref = {"file": "src/app.py", "line": 3, "source_path": "README.md", "source_sha256": "0" * 64}
+    r, _ = run(ws, READ, answer(finding(evidence=[model_ref])))
+    assert r.model_dump()["findings"][0]["evidence"][0] == {
+        "file": "src/app.py", "line": 3, "quote": "TIMEOUT = 45", "valid": True, "problem": None,
+        "source_path": "src/app.py", "source_sha256": sha256((repo / "src/app.py").read_bytes()).hexdigest(),
+    }
 
 
 def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
