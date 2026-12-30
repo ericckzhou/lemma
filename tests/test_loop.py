@@ -142,6 +142,31 @@ def test_answer_after_the_tool_call_limit_is_kept_and_says_it_was_capped(ws):
     assert model.tools[0] == model.tools[1] == ["Read", "Grep", "Glob"]
 
 
+@pytest.mark.parametrize(("capped", "status", "gaps", "outcome", "complete"), [
+    (False, "answered", [], "done", True),
+    (False, "answered", ["Retry branch unchecked"], "incomplete", False),
+    (False, "insufficient", [], "done", True),
+    (True, "answered", [], "limit_tool_calls", True),
+    (True, "answered", ["Retry branch unchecked"], "limit_tool_calls", False),
+    (True, "insufficient", [], "limit_tool_calls", False),
+])
+def test_final_answer_completeness(ws, capped, status, gaps, outcome, complete):
+    from lemma.handoff import final_answer, project
+
+    report, _ = run(ws, READ * (2 if capped else 1), answer(finding(status=status, coverage_gaps=gaps)),
+                    max_tool_calls=1)
+    assert report.outcome == outcome
+    assert report.unanswered == ([] if complete else [1])
+    assert report.references_valid is complete
+    assert report.stats.requests == 2 and report.stats.tool_calls == 1
+    (result,) = report.findings
+    assert (result.status, result.coverage_gaps) == (status, gaps)
+    assert result.evidence[0].valid and result.evidence[0].quote == "TIMEOUT = 45"
+    handoff = final_answer(project(report.model_dump()))
+    assert handoff["status"] == ("answered" if complete and status == "answered" else "insufficient")
+    assert handoff["evidence"] == [{"file": "src/app.py", "line": 3}]
+
+
 def test_unreadable_final_reply_still_says_which_cap(ws):
     r, _ = run(ws, READ * 2, "no json here", max_tool_calls=1)
     assert r.outcome == "limit_tool_calls" and not r.findings and r.error.startswith("after the tool-call limit")

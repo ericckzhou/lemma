@@ -131,11 +131,14 @@ async def investigate(questions: list[str], ws: Workspace, llm: Inference, limit
             report.findings = [_partial(f) for f in findings.values()]
             report.unanswered = list(range(1, len(questions) + 1))
             report.references_valid = False
-        elif report.outcome == "done":
+        else:
             gaps = set(report.unanswered)
-            gaps.update(f.question for f in report.findings if f.coverage_gaps)
+            # A normal abstention can settle a question; a capped one cannot establish it was settled.
+            gaps.update(f.question for f in report.findings
+                        if f.coverage_gaps or (run.capped and f.status == "insufficient"))
             if gaps:
-                report.outcome = "incomplete"
+                if report.outcome == "done":
+                    report.outcome = "incomplete"
                 report.error = "The report leaves some questions or requested coverage incomplete."
                 report.references_valid = False
                 report.unanswered = sorted(gaps)
