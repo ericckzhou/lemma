@@ -89,6 +89,11 @@ unfinished questions remain listed in `unanswered`. Checkpoint citations
 were checked when recorded. They do not establish that the investigation
 covered the full question. A final reply that leaves questions unanswered
 or declares coverage gaps for them has the `incomplete` outcome.
+Lemma accepts identical validated reports once, but a different or invalid
+report after a valid one makes the reply ambiguous (`invalid_answer` unless
+a limit takes precedence). Conflicting entries in one report leave that
+question unanswered with checked evidence retained, and Lemma skips
+ambiguous checkpoints.
 
 A caller can pass `out_of_scope`: what the questions deliberately leave out.
 Lemma numbers the entries, and the model may attach a note to one of those
@@ -205,6 +210,7 @@ largest prompt that check would have admitted. The same fields are available in
 the local metrics. Axiom retains the report in the attempt directory. Use
 `lemma-mcp --version` to check the package version, checkout SHA and change
 state through the configured executable without starting the server.
+See [Runtime worktree](RUNTIME.md) to isolate the worker from development branch switches.
 
 Earlier versions may have left content in existing logs. Keep the log
 directory private and review client and inference-server logging separately.

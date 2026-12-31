@@ -101,6 +101,23 @@ def test_checkpoint_precedes_tool_execution_and_survives_failure(ws, failure, ou
     assert report.findings[0].coverage_gaps == ["Retry behaviour unchecked."]
 
 
+@pytest.mark.parametrize("text", [answer(finding()) + answer(), answer(finding(), finding(answer="30 seconds"))])
+def test_ambiguous_checkpoint_records_nothing(ws, text):
+    call = ToolCall("next", "Read", '{"path":"README.md"}')
+    model = MeteredModel([("Read", {"path": "src/app.py"})], Completion(Message("assistant", text, [call])),
+                         InferenceTimeout("timeout"))
+    report = run(ws, model)
+    assert report.outcome == "limit_time" and not report.findings
+
+
+def test_ambiguous_final_preserves_context_limit(ws, repo):
+    (repo / "wide.txt").write_text(("x" * 100 + "\n") * 100)
+    model = MeteredModel([("Read", {"path": "src/app.py"})], [("Read", {"path": "wide.txt"})],
+                         answer(finding()) + answer())
+    report = run(ws, model, context_budget=9000)
+    assert report.outcome == "limit_context" and not report.findings and report.unanswered == [1]
+
+
 def test_context_finalization_cannot_replace_a_valid_checkpoint_with_abstention(ws, repo):
     (repo / "wide.txt").write_text("".join(f"{n}: {'é漢' * 40}\n" for n in range(100)), encoding="utf-8")
     checkpoint = Completion(Message("assistant", answer(finding()), [ToolCall("wide", "Read", '{"path":"wide.txt"}')]),

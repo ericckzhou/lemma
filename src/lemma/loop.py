@@ -284,7 +284,7 @@ class _Run:
         if not text.lstrip().startswith("{"):
             return
         answers = parse(text, self.deadline.check)
-        if answers is None:
+        if answers is None or _conflicts(answers, self.question_count, self.deadline.check):
             return
         verifier = evidence.Verifier(self.ws)
         for answer in answers:
@@ -486,19 +486,44 @@ class _Run:
 
 
 def parse(text: str, check: Callable[[], object] = lambda: None) -> list[Answer] | None:
-    """The answers in a reply. Accepts a code fence or prose around the JSON."""
-    for i, c in enumerate(text):
-        if i % 256 == 0:
-            check()
-        if c != "{":
+    """The answers in a reply. Accepts a code fence or prose around the JSON. After one valid report, another
+    that differs or does not validate makes the reply ambiguous: neither is trusted."""
+    decoder = json.JSONDecoder()
+    answers = None
+    i = 0
+    while i < len(text):
+        check()
+        start = text.find("{", i, i + 256)
+        if start < 0:
+            i += 256
             continue
         try:
-            found = json.JSONDecoder().raw_decode(text[i:])[0]
-            if "findings" in found:
-                return [Answer.model_validate(a) for a in found["findings"]]
-        except (ValueError, TypeError, RecursionError):  # pydantic's ValidationError is a ValueError
+            found, end = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            found = {}
+        if "findings" not in found:
+            i = start + 1  # a report may be wrapped in another object
             continue
-    return None
+        i = end  # past the report: an object inside it is not a second one
+        try:
+            entries = found["findings"]
+            candidate = [Answer.model_validate(a) for a in entries] if isinstance(entries, list) else None
+        except (ValueError, TypeError, RecursionError):  # pydantic's ValidationError is a ValueError
+            candidate = None
+        if answers is not None and candidate != answers:
+            return None
+        answers = candidate
+    return answers
+
+
+def _conflicts(answers: list[Answer], questions: int, check: Callable[[], object]) -> set[int]:
+    first = {}
+    conflicts = set()
+    for a in answers:
+        check()
+        if 1 <= a.question <= questions and first.setdefault(a.question, a) != a:
+            conflicts.add(a.question)
+    return conflicts
 
 
 def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Callable[[], object],
@@ -508,6 +533,7 @@ def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Call
     if answers is None:
         raise Stopped("invalid_answer", "the model's reply was not in the requested form")
     sound, seen = True, set()
+    conflicts = _conflicts(answers, questions, check)
     verifier = evidence.Verifier(ws)
     for a in answers:
         check()
@@ -516,6 +542,8 @@ def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Call
             continue
         seen.add(a.question)
         f = _checked_finding(a, verifier, check, out_of_scope)
+        if a.question in conflicts:
+            f.coverage_gaps.append("Conflicting answers for this question.")
         report.findings.append(f)
         problems = [f"{e.file}:{e.line}: {e.problem}" for e in f.evidence if not e.valid]
         if f.status == "answered" and not f.evidence:
@@ -524,7 +552,7 @@ def _judge(report: Report, text: str, questions: int, ws: Workspace, check: Call
         report.warnings += [f"question {f.question}: not checked, excluded by the caller: {declared}"
                             for declared in dict.fromkeys(n.declared for n in f.out_of_scope)]
         sound = sound and not problems
-    report.unanswered = [i for i in range(1, questions + 1) if i not in seen]
+    report.unanswered = [i for i in range(1, questions + 1) if i not in seen or i in conflicts]
     report.references_valid = sound and not report.unanswered
 
 
