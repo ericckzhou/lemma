@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import time
 from pathlib import PurePosixPath
@@ -46,6 +47,19 @@ def test_root_must_be_approved(repo, settings, tmp_path):
         Workspace(repo, Settings.model_validate({"inference": {"model": "fake"}}))  # no approved roots: nothing is allowed
     with Workspace(repo.parent, settings) as parent:
         assert parent.root == repo.parent
+
+
+def test_requested_root_refuses_parent_segments_and_external_links(repo, settings, tmp_path):
+    link = repo / "link"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", link, outside], check=True)
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    for root in (repo / "src" / "..", link):
+        with pytest.raises(Refused):
+            Workspace(root, settings)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
