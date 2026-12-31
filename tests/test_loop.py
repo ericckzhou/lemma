@@ -40,6 +40,27 @@ def test_accepts_fences_and_prose(ws, text):
     assert run(ws, READ, text.replace("{}", answer(finding())))[0].references_valid
 
 
+@pytest.mark.parametrize("later", [answer(finding(status="insufficient")), '{"findings": [{}]}'])
+def test_ambiguous_reports_are_invalid(ws, later):
+    r, _ = run(ws, READ, answer(finding()) + "\nCorrection: " + later)
+    assert (r.outcome, r.findings, r.unanswered, r.references_valid) == ("invalid_answer", [], [1], False)
+
+
+def test_repeated_report_compares_validated_answers_and_skips_nested_objects(ws):
+    text = '{"findings": [{}]}' + answer(finding(example={"findings": []})) + answer(finding(coverage_gaps=[]))
+    r, _ = run(ws, READ, text)
+    assert r.references_valid and len(r.findings) == 1 and not r.warnings
+
+
+def test_a_wrapped_report_is_still_read(ws):
+    assert run(ws, READ, '{"result": ' + answer(finding()) + "}")[0].references_valid
+
+
+def test_ambiguous_final_preserves_tool_limit(ws):
+    r, _ = run(ws, READ * 2, answer(finding()) + answer(), max_tool_calls=1)
+    assert r.outcome == "limit_tool_calls" and not r.findings and r.unanswered == [1]
+
+
 @pytest.mark.parametrize("change", [{"file": "src/nope.py"}, {"line": 99}, {"line": 0}, {"line": -1},
                                     {"file": "README.md", "line": 1}, {"file": ".env", "line": 1}, {"file": "../../outside.txt", "line": 1}])
 def test_bad_evidence_is_caught(ws, change):
@@ -74,6 +95,14 @@ def test_response_keeps_production_evidence_fields(ws, repo):
 def test_answer_without_evidence_is_flagged_but_insufficient_is_fine(ws):
     assert not run(ws, answer(finding(evidence=[])))[0].references_valid
     assert run(ws, answer(finding(status="insufficient", evidence=[])))[0].references_valid
+
+
+def test_conflicting_answers_leave_only_that_question_open(ws):
+    text = answer(finding(), finding(2), finding(answer="30 seconds"), finding())
+    r, _ = run(ws, READ, text, questions=("a", "b"), max_questions=2)
+    assert (r.outcome, r.unanswered, r.references_valid) == ("incomplete", [1], False)
+    assert r.findings[0].evidence[0].valid and r.findings[0].evidence[0].quote == "TIMEOUT = 45"
+    assert any("conflict" in note.lower() for note in r.warnings + r.findings[0].coverage_gaps)
 
 
 def test_missing_and_extra_answers(ws):
